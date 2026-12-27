@@ -17,6 +17,13 @@ class RouterError(Exception):
     pass
 
 
+class UnmappedError(RouterError):
+    """No rule covers this folder. Distinct from a rule that is ambiguous or broken."""
+
+
+SHIM_MARKER = b"# ghr-shim"
+# GUI apps and services often start without Homebrew on PATH.
+FALLBACK_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin")
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
 
@@ -28,6 +35,24 @@ def clean_env():
     env.pop("GH_DEBUG", None)
     env.pop("DEBUG", None)
     return env
+
+
+def is_shim(path):
+    try:
+        with open(path, "rb") as stream:
+            return SHIM_MARKER in stream.read(256)
+    except OSError:
+        return False
+
+
+def real_gh():
+    """Find GitHub CLI itself, never the ghr shim that stands in front of it."""
+    for folder in [*os.environ.get("PATH", "").split(os.pathsep), *FALLBACK_DIRS]:
+        candidate = os.path.join(folder, "gh")
+        # A relative PATH entry would let a checkout supply its own gh.
+        if os.path.isabs(folder) and os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not is_shim(candidate):
+            return candidate
+    raise RouterError("Could not find GitHub CLI. Install gh from https://cli.github.com.")
 
 
 def capture(command, cwd=None, env=None):
@@ -139,7 +164,7 @@ def remote_target(path, name, host=None):
 
 
 def accounts():
-    result = capture(["gh", "auth", "status", "--json", "hosts"], env=clean_env())
+    result = capture([real_gh(), "auth", "status", "--json", "hosts"], env=clean_env())
     try:
         hosts = json.loads(result.stdout)["hosts"]
         # Explicitly allowlist fields. Never relay token-bearing gh output to the UI.
@@ -152,7 +177,7 @@ def accounts():
 
 def token_for(host, account):
     validate_identity(host, account)
-    result = capture(["gh", "auth", "token", "--hostname", host, "--user", account], env=clean_env())
+    result = capture([real_gh(), "auth", "token", "--hostname", host, "--user", account], env=clean_env())
     token = result.stdout.strip()
     if result.returncode or not token or "\n" in token or "\r" in token:
         raise RouterError(f"No stored credential for {account} on {host}. Run gh auth login --hostname {host}.")
@@ -308,7 +333,7 @@ def resolve(path, host=None, use_pin=False, target=None):
     mapping = resolve_owner(path, repo, host, target, owners)
     if mapping:
         return mapping
-    raise RouterError(f"No account mapping for {path}. Run ghr map {shlex.quote(str(path))} --account USER.")
+    raise UnmappedError(f"No account mapping for {path}. Run ghr map {shlex.quote(str(path))} --account USER.")
 
 
 def add_owner(owner, host, account):
@@ -365,18 +390,59 @@ def remove_mapping(path, host, target=None):
         data["mappings"] = [m for m in data["mappings"] if (m["path"], m["host"], m.get("repo")) != (path, host.lower(), target)]
 
 
-def helper_command():
+def python_command(module):
+    """Build a command that runs a ghr module from any folder.
+
+    Git and agents start these inside checkouts. Isolated mode (-I) keeps Python from
+    importing modules out of that folder, which would run code from an untrusted repository.
+    """
     # The module's installation path must work even without a venv on PATH.
     installed = str(Path(__file__).resolve())
     if "/Cellar/ghr/" in installed:
         prefix = installed.split("/Cellar/ghr/", 1)[0]
         stable_python = Path(prefix) / "opt/ghr/libexec/bin/python"
         if stable_python.is_file():
-            return "!" + shlex.join([str(stable_python), "-m", "ghr", "credential"])
+            return [str(stable_python), "-I", "-m", module]
     root = str(Path(__file__).resolve().parent.parent)
-    return "!" + shlex.join([sys.executable, "-c",
-        f"import sys; sys.path.insert(0, {root!r}); from ghr.cli import main; main()",
-        "credential"])
+    return [sys.executable, "-I", "-c",
+            f"import sys; sys.path.insert(0, {root!r}); from {module} import main; main()"]
+
+
+def helper_command():
+    return "!" + shlex.join([*python_command("ghr.cli"), "credential"])
+
+
+def is_unsafe_helper(value):
+    """Recognize helpers written before isolated mode."""
+    try:
+        words = shlex.split(value.lstrip("!"))
+    except ValueError:
+        return False
+    return words[-1:] == ["credential"] and "-I" not in words and (
+        words[1:3] == ["-m", "ghr"] or (words[1:2] == ["-c"] and "from ghr.cli import main" in value))
+
+
+def repair_helpers():
+    """Rewrite helpers saved by older versions, globally and in every mapped checkout."""
+    scopes = [(["git", "config", "--global"], "global")]
+    seen = set()
+    for mapping in read_config()["mappings"]:
+        repo = repository(mapping["path"]) if Path(mapping["path"]).is_dir() else None
+        if repo and repo["primary"] not in seen:
+            seen.add(repo["primary"])
+            scopes.append((["git", "-C", repo["primary"], "config", "--local"], repo["primary"]))
+    repaired = []
+    for prefix, label in scopes:
+        found = capture(prefix + ["--null", "--get-regexp", r"^credential\..*\.helper$"]).stdout
+        for entry in filter(None, found.split("\0")):
+            key, _, value = entry.partition("\n")
+            if is_unsafe_helper(value):
+                # Match the exact old value so other helpers for the same host stay in place.
+                pattern = "^" + re.sub(r"([][\\.^$*+?(){}|])", r"\\\1", value) + "$"
+                if capture(prefix + ["--replace-all", key, helper_command(), pattern]).returncode:
+                    raise RouterError(f"Could not update the Git helper in {label}.")
+                repaired.append(label)
+    return sorted(set(repaired))
 
 
 def credential(action, stream, output):

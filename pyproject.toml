@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "github-account-router"
-version = "0.3.0"
-description = "Repository-scoped GitHub authentication for concurrent agents"
+version = "1.0.0"
+description = "Pick the right GitHub login for each repository, in every agent and terminal"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
@@ -19,4 +19,4 @@ ghr = "ghr.cli:main"
 packages = ["ghr"]
 
 [tool.setuptools.package-data]
-ghr = ["web/*"]
+ghr = ["web/*", "gh_flags.json"]

@@ -120,7 +120,7 @@ class MachineTests(unittest.TestCase):
 
     def test_homebrew_git_helper_uses_stable_opt_path(self):
         with patch("ghr.core.__file__", "/opt/homebrew/Cellar/ghr/HEAD-example/libexec/lib/python3.13/site-packages/ghr/core.py"), patch("pathlib.Path.is_file", return_value=True):
-            self.assertEqual(helper_command(), "!/opt/homebrew/opt/ghr/libexec/bin/python -m ghr credential")
+            self.assertEqual(helper_command(), "!/opt/homebrew/opt/ghr/libexec/bin/python -I -m ghr.cli credential")
 
     def test_pairing_does_not_forward_session_keys_across_redirects(self):
         destination_calls = []
