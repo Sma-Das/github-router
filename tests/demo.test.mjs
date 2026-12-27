@@ -99,3 +99,21 @@ test('demo computers have separate folders and independently persisted routes', 
   api.reset();
   assert.equal((await api.request('/api/machines/build-server/state')).mappings.length, 6);
 });
+
+test('owner rules cover repositories without a route, persist, and reset', async () => {
+  const storage = new Map();
+  const api = browser(storage);
+  const account = async folder => (await api.request(`/api/scan?path=~/GitHub/${folder}`)).repositories[0].account;
+  assert.equal((await api.request('/api/state')).owners.length, 2);
+  assert.equal(await account('work/design-system'), 'alex-work');
+  assert.equal(await account('personal/dotfiles'), 'alex-dev');
+  await api.request('/api/owners', { method: 'PUT', body: JSON.stringify({ owner: 'ACME', host: 'github.com', account: 'alex-dev' }) });
+  assert.equal(await account('work/design-system'), 'alex-dev');
+  assert.equal(await account('work/api-service'), 'alex-work', 'a folder route still wins');
+  assert.equal((await browser(storage).request('/api/state')).owners.find(o => o.owner === 'acme').account, 'alex-dev');
+  await api.request('/api/owners', { method: 'DELETE', body: JSON.stringify({ owner: '*', host: 'github.com' }) });
+  assert.equal(await account('personal/dotfiles'), null);
+  await assert.rejects(api.request('/api/owners', { method: 'PUT', body: JSON.stringify({ owner: 'a/b', host: 'github.com', account: 'alex-dev' }) }), /owner/);
+  api.reset();
+  assert.equal((await api.request('/api/state')).owners.length, 2);
+});

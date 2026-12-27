@@ -27,5 +27,10 @@ elif args[:2] == ["auth", "token"]:
     print("fixture-token-" + user)
 elif args[:2] == ["api", "/user"]:
     print(os.environ.get("GH_TOKEN") or os.environ.get("GH_ENTERPRISE_TOKEN"))
+elif args[:1] == ["--version"]:
+    print("gh version 2.105.0 (fixture)")
+elif args[:1] in (["pr"], ["issue"], ["repo"], ["api"], ["auth"]):
+    # Show what a routed command received.
+    print(json.dumps({"args": args, "token": os.environ.get("GH_TOKEN"), "enterprise": os.environ.get("GH_ENTERPRISE_TOKEN")}))
 else:
     sys.exit(7)

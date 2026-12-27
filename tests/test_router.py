@@ -17,49 +17,10 @@ from urllib.request import Request, urlopen
 from ghr import core
 from ghr.server import make_server, trusted_origin
 
+from support import ROOT, Sandbox
 
-ROOT = Path(__file__).resolve().parents[1]
 
-
-class RouterTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="ghr-tests-")
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        fake = self.bin / "gh"
-        fake.write_bytes((ROOT / "tests" / "fixtures" / "gh").read_bytes())
-        fake.chmod(0o755)
-        env = {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
-               "GHR_CONFIG": str(self.root / "config.json"),
-               "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
-               "PYTHONPATH": str(ROOT)}
-        self.environ = patch.dict(os.environ, env)
-        self.environ.start()
-        self.addCleanup(self.environ.stop)
-        for key in (*core.TOKEN_VARS, "GHR_PINNED_PATH", "GHR_PINNED_HOST", "GHR_PINNED_ACCOUNT",
-                    "GHR_PINNED_REMOTES", "GHR_PINNED_OVERRIDE", "GIT_CONFIG_COUNT"):
-            os.environ.pop(key, None)
-
-    def run_cmd(self, *args, cwd=None, env=None, input=None, check=True):
-        return subprocess.run(args, cwd=cwd or self.root, env=env, input=input,
-                              capture_output=True, text=True, check=check)
-
-    def repo(self, name, owner="owner", host="github.com"):
-        path = self.root / name
-        path.mkdir()
-        self.run_cmd("git", "init", "-q", str(path))
-        self.run_cmd("git", "-C", str(path), "remote", "add", "origin", f"https://{host}/{owner}/{name}.git")
-        return path
-
-    def cli(self, *args, **kwargs):
-        return self.run_cmd(sys.executable, "-m", "ghr", *args, **kwargs)
-
-    def fill(self, path, env=None):
-        return self.run_cmd("git", "credential", "fill", cwd=path, env=env,
-                            input="protocol=https\nhost=github.com\npath=org/repo.git\n\n")
-
+class RouterTests(Sandbox):
     def test_parallel_git_credentials_and_api_calls_are_isolated(self):
         first, second = self.repo("repo-1"), self.repo("repo-2")
         core.add_mapping(first, "github.com", "user-1")
@@ -102,6 +63,20 @@ class RouterTests(unittest.TestCase):
         link.symlink_to(path, target_is_directory=True)
         self.assertEqual(core.resolve(link)["account"], "user-2")
         self.assertEqual(core.resolve(parent)["account"], "user-1")
+
+    def test_same_checkout_mapped_twice_through_a_symlink_resolves_unless_accounts_differ(self):
+        path = self.repo("real")
+        core.add_mapping(path, "github.com", "user-1")
+        link = self.root / "link"
+        link.symlink_to(path, target_is_directory=True)
+        for account in ("user-1", "user-2"):
+            with core.edit_config() as data:
+                data["mappings"] = [data["mappings"][0], {"path": str(link), "host": "github.com", "account": account}]
+            if account == "user-1":
+                self.assertEqual(core.resolve(path)["account"], "user-1")
+            else:
+                with self.assertRaises(core.RouterError):
+                    core.resolve(path)
 
     def test_linked_worktree_inherits_and_can_override(self):
         primary = self.repo("primary")
@@ -210,6 +185,32 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 400)
         json.load(urlopen(Request(base + "api/mappings", data=json.dumps(route).encode(), headers=headers, method="DELETE")))
         self.assertEqual(core.read_config()["mappings"], [])
+
+    def test_dashboard_owner_rules(self):
+        server, url = make_server(0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base, session = url.split("#")
+        headers = {"Authorization": "Bearer " + session, "Content-Type": "application/json"}
+
+        def send(method, **rule):
+            return json.load(urlopen(Request(base + "api/owners", data=json.dumps(rule).encode(), headers=headers, method=method)))
+
+        rule = {"owner": "acme", "host": "github.com", "account": "user-2"}
+        self.assertEqual(send("PUT", **dict(rule, owner="ACME")), rule)
+        self.assertEqual(json.load(urlopen(Request(base + "api/state", headers=headers)))["owners"], [rule])
+        for bad in (dict(rule, account="unknown"), dict(rule, owner="a/b"), {"path": "/x", "host": "github.com", "account": "user-2"}):
+            with self.assertRaises(HTTPError) as error:
+                send("PUT", **bad)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(base + "api/owners", data=b"{}", headers={"Content-Type": "application/json"}, method="PUT"))
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+        send("DELETE", owner="acme", host="github.com")
+        self.assertEqual(core.read_config()["owners"], [])
 
     def test_dashboard_trusted_proxy_origin_preserves_session_checks(self):
         path = self.repo("tailscale-repo")
@@ -336,6 +337,61 @@ class RouterTests(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(core.RouterError):
                 core.add_mapping(path, "github.com", "user-1", target)
         self.assertEqual(core.read_config()["mappings"], [])
+
+    def test_owner_rules_route_unmapped_checkouts_and_targets_from_any_folder(self):
+        personal, work = self.repo("personal", owner="Me"), self.repo("work", owner="Work-Org")
+        core.add_owner("work-org", "github.com", "user-2")
+        with self.assertRaises(core.RouterError):
+            core.resolve(personal)  # Without '*', unlisted owners still stop.
+        core.add_owner("*", "github.com", "user-1")
+        core.setup_helper("github.com", global_scope=True)
+        cases = [(personal, "me/personal", "user-1"), (work, "work-org/work", "user-2")] * 8
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            filled = list(pool.map(lambda c: (self.fill_target(c[0], c[1]), c[2]), cases))
+            api = list(pool.map(lambda c: (self.cli("gh", "--repo", c[1], "--", "api", "/user"), c[2]), cases))
+        for result, account in filled:
+            self.assertIn("password=fixture-token-" + account, result.stdout)
+        for result, account in api:
+            self.assertEqual(result.stdout.strip(), "fixture-token-" + account)
+        self.assertEqual(core.resolve(work)["account"], "user-2")
+
+    def test_folder_mapping_wins_for_own_remotes_but_not_for_another_repository(self):
+        path = self.repo("mapped", owner="work-org")
+        core.add_mapping(path, "github.com", "user-1")
+        core.add_owner("work-org", "github.com", "user-2")
+        self.assertEqual(core.resolve(path)["account"], "user-1")
+        self.assertEqual(core.resolve(path, target="work-org/mapped")["account"], "user-1")
+        self.assertEqual(core.resolve(path, target="Work-Org/other")["account"], "user-2")
+        self.assertEqual(core.resolve(path, target="unlisted/other")["account"], "user-1")
+
+    def test_owner_rules_with_mixed_remotes_require_a_choice_and_pin_each_remote(self):
+        path = self.repo("mixed", owner="me")
+        self.run_cmd("git", "-C", str(path), "remote", "add", "work", "https://github.com/work-org/mixed.git")
+        core.add_owner("me", "github.com", "user-1")
+        core.add_owner("work-org", "github.com", "user-2")
+        with self.assertRaisesRegex(core.RouterError, "different accounts"):
+            core.resolve(path)
+        env = core.process_env(core.resolve(path, "github.com", target="me/mixed"))
+        core.add_owner("work-org", "github.com", "user-1")  # A running process keeps its routes.
+        self.assertIn("username=user-1", self.fill_target(path, "me/mixed", env).stdout)
+        self.assertIn("username=user-2", self.fill_target(path, "work-org/mixed", env).stdout)
+        self.assertNotEqual(self.fill_target(path, "unknown/repo", env, check=False).returncode, 0)
+
+    def test_owner_rules_are_scoped_to_host_validated_and_kept_by_mapping_edits(self):
+        path = self.repo("enterprise", host="git.example.com")
+        core.add_owner("*", "github.com", "user-1")
+        with self.assertRaises(core.RouterError):
+            core.resolve(path)
+        for owner, account in (("a/b", "user-1"), ("", "user-1"), ("me", "missing")):
+            with self.subTest(owner=owner), self.assertRaises(core.RouterError):
+                core.add_owner(owner, "github.com", account)
+        with self.assertRaises(core.RouterError):  # Never send an enterprise repo to github.com.
+            core.resolve(path, target="owner/enterprise")
+        core.add_mapping(path, "git.example.com", "user-2")
+        self.assertEqual(core.resolve(path, target="owner/enterprise")["host"], "git.example.com")
+        self.assertEqual(json.loads(self.cli("owners", "list").stdout), [{"owner": "*", "host": "github.com", "account": "user-1"}])
+        self.cli("owners", "remove", "*")
+        self.assertEqual(core.read_config()["owners"], [])
 
 
 if __name__ == "__main__":

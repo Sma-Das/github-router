@@ -1,9 +1,9 @@
 class Ghr < Formula
   include Language::Python::Virtualenv
 
-  desc "Repository-scoped GitHub authentication for concurrent agents"
-  homepage "https://github.com/Sma-Das/multi-github-account"
-  head "https://github.com/Sma-Das/multi-github-account.git", branch: "main"
+  desc "Pick the right GitHub login for each repository"
+  homepage "https://github.com/Sma-Das/github-router"
+  head "https://github.com/Sma-Das/github-router.git", branch: "main"
   license "MIT"
 
   depends_on "gh"
@@ -14,7 +14,7 @@ class Ghr < Formula
   end
 
   test do
-    assert_match "0.3.0", shell_output("#{bin}/ghr --version")
+    assert_match "1.0.0", shell_output("#{bin}/ghr --version")
     assert_match "[]", shell_output("GHR_CONFIG=#{testpath}/config.json #{bin}/ghr list")
   end
 end

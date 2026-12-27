@@ -93,6 +93,17 @@ class MachineTests(unittest.TestCase):
         remote_request("office", "/api/mappings", "DELETE", route)
         self.assertEqual(self.routes, [])
 
+    def test_remote_owner_rules_are_forwarded_and_older_versions_are_recognized(self):
+        add_machine("office", self.url)
+        self.assertNotIn("owners", remote_request("office", "/api/state"))
+        rule = {"owner": "acme", "host": "github.com", "account": "remote-user"}
+        saved = remote_request("office", "/api/owners", "PUT", dict(rule, token="must-not-relay"))
+        self.assertEqual(saved, rule)
+        self.assertEqual(self.routes, [rule])
+        self.assertEqual(remote_request("office", "/api/owners", "DELETE", rule), {"removed": True})
+        with self.assertRaises(RouterError):
+            remote_request("office", "/api/session", "PUT", rule)
+
     def test_parallel_pairing_preserves_each_machine(self):
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(lambda n: add_machine(f"machine-{n}", self.url), range(8)))
@@ -120,7 +131,7 @@ class MachineTests(unittest.TestCase):
 
     def test_homebrew_git_helper_uses_stable_opt_path(self):
         with patch("ghr.core.__file__", "/opt/homebrew/Cellar/ghr/HEAD-example/libexec/lib/python3.13/site-packages/ghr/core.py"), patch("pathlib.Path.is_file", return_value=True):
-            self.assertEqual(helper_command(), "!/opt/homebrew/opt/ghr/libexec/bin/python -m ghr credential")
+            self.assertEqual(helper_command(), "!/opt/homebrew/opt/ghr/libexec/bin/python -I -m ghr.cli credential")
 
     def test_pairing_does_not_forward_session_keys_across_redirects(self):
         destination_calls = []
