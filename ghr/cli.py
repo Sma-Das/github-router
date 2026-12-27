@@ -24,6 +24,11 @@ def initialize(args):
     for _, login in rules:
         if (args.host, login) not in signed_in:
             raise RouterError(f"{login} is not signed in on {args.host}. Run gh auth login --hostname {args.host}.")
+    # Find problems with later steps now, while nothing has changed.
+    if not args.no_shim:
+        gh.shim_path(args.shim_dir)
+    if not args.no_sync:
+        integrations.sync(dry_run=True)
     result = {"owners": [add_owner(owner, args.host, login) for owner, login in rules] or read_config()["owners"]}
     if not args.no_shim:
         result["shim"] = gh.install_shim(args.shim_dir)
@@ -237,6 +242,7 @@ def main(argv=None):
             env = process_env(mapping)
             os.chdir(path)
             if command[0] == "gh":
+                gh.drop_foreign_token(command[1:], env, mapping["host"])
                 command[0] = real_gh()
             os.execvpe(command[0], command, env)
             return

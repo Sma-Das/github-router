@@ -31,7 +31,8 @@ def parse(text):
         # pflag prints [=true|false] or nothing after a switch, and a type name after a value flag.
         if flag and current is not None:
             rest = line[flag.end(2):]
-            if rest.startswith("[=") or not re.match(r" \S", rest):
+            # --commit string[="last"] takes a value only after an equals sign.
+            if re.match(r"(?: \S+)?\[=", rest) or not re.match(r" \S", rest):
                 switches.update(filter(None, (flag[1], flag[2])))
                 continue
             current["short"] += flag[1] or ""

@@ -30,18 +30,33 @@ def home():
     return Path.home()
 
 
-def write_atomic(path, text):
-    """Replace a file in one step. Follow symlinks so shared dotfiles stay linked."""
+class ChangedError(RouterError):
+    """Another program wrote the file after ghr read it."""
+
+
+def child(container, key):
+    """Return a nested settings object, creating it if missing. Refuse shapes ghr does not know."""
+    if container.get(key) is None:
+        container[key] = {}
+    if not isinstance(container[key], dict):
+        raise RouterError(f"Unsupported settings under {key!r}. This version of ghr may be too old for the tool.")
+    return container[key]
+
+
+def write_atomic(path, text, expected):
+    """Replace a file in one step, unless it changed. Follow symlinks so shared dotfiles stay linked."""
     path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     descriptor, temporary = tempfile.mkstemp(prefix=".ghr-", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, mode)
+        if read_text(path) != expected:
+            raise ChangedError(f"{path} keeps changing. Close the tool that uses it, then run ghr sync again.")
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -50,7 +65,9 @@ def write_atomic(path, text):
 
 def read_text(path):
     try:
-        return Path(path).read_text(encoding="utf-8")
+        # Keep line endings as they are.
+        with open(path, encoding="utf-8", newline="") as stream:
+            return stream.read()
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as error:
@@ -71,6 +88,11 @@ class Integration:
         raise NotImplementedError
 
     def warnings(self):
+        """Settings that stop the rules from working."""
+        return []
+
+    def extras(self):
+        """Rules the tool has and ghr does not."""
         return []
 
 
@@ -96,11 +118,12 @@ class T3Code(Integration):
         return text, data
 
     def github(self, data):
-        section = data
-        for key in ("sourceControlHosts", "github"):
-            section = section.get(key, {})
-            if not isinstance(section, dict):
-                raise RouterError("Unsupported T3 Code account settings. This version of ghr may be too old for it.")
+        section = child(child(data, "sourceControlHosts"), "github")
+        for key in ("tokens", "signIns"):
+            child(section, key)
+        for host in child(section, "hosts"):
+            for key in ("owners", "repositories"):
+                child(child(section["hosts"], host), key)
         return section
 
     def rules(self):
@@ -121,29 +144,30 @@ class T3Code(Integration):
         for (host, repo), accounts in choices.items():
             entry = hosts.setdefault(host, {"owners": {}, "repositories": {}})
             account = next(iter(accounts))
-            if len(accounts) == 1 and account != entry["owners"].get(repo.split("/")[0], entry.get("account")):
-                entry["repositories"][repo] = account
+            if len(accounts) == 1:
+                # None removes an older exception that the owner rule now covers.
+                covered = account == entry["owners"].get(repo.split("/")[0], entry.get("account"))
+                entry["repositories"][repo] = None if covered else account
         return hosts
 
     def plan(self, prune=False):
         text, data = self.read()
+        self.github(json.loads(json.dumps(data)))  # Check a copy, so that empty sections are not added.
+        rules = self.rules()
         before = json.dumps(data)
-        self.github(data)  # Validate before changing anything.
-        section = data.setdefault("sourceControlHosts", {}).setdefault("github", {})
-        hosts = section.setdefault("hosts", {})
-        for host, rules in self.rules().items():
-            entry = hosts.setdefault(host, {"enabled": True})
-            if not isinstance(entry, dict):
-                raise RouterError("Unsupported T3 Code account settings. This version of ghr may be too old for it.")
-            if rules.get("account"):
-                entry["account"] = rules["account"]
+        for host, wanted in rules.items():
+            hosts = child(child(child(data, "sourceControlHosts"), "github"), "hosts")
+            entry = hosts.setdefault(host, {"enabled": True}) or child(hosts, host)
+            if wanted.get("account"):
+                entry["account"] = wanted["account"]
             elif prune:
                 entry.pop("account", None)
             for kind in ("owners", "repositories"):
-                merged = {**({} if prune else entry.get(kind) or {}), **rules[kind]}
-                if merged or kind in entry:
-                    entry[kind] = dict(sorted(merged.items()))
-        if json.dumps(data) == before or not self.rules():
+                merged = {**({} if prune else entry.get(kind) or {}), **wanted[kind]}
+                merged = {key: account for key, account in sorted(merged.items()) if account}
+                if merged != (entry.get(kind) or {}):
+                    entry[kind] = merged
+        if json.dumps(data) == before:
             return {}
         return {self.path(): json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if (text or "").endswith("\n") else "")}
 
@@ -151,20 +175,27 @@ class T3Code(Integration):
         section = self.github(self.read()[1])
         found = []
         for host in self.rules():
-            if (section.get("tokens") or {}).get(host) or (section.get("signIns") or {}).get(host):
+            if section["tokens"].get(host) or section["signIns"].get(host):
                 found.append(f"T3 Code has its own sign-in for {host}, which overrides account rules. "
                              "Remove it in Settings > Source control & issues.")
-            if (section.get("hosts") or {}).get(host, {}).get("enabled") is False:
+            if section["hosts"].get(host, {}).get("enabled") is False:
                 found.append(f"T3 Code has {host} turned off in Settings > Source control & issues.")
         return found
+
+    def extras(self):
+        section, rules = self.github(self.read()[1]), self.rules()
+        names = [name for host, wanted in rules.items() for kind in ("owners", "repositories")
+                 for name in section["hosts"].get(host, {}).get(kind, {}) if name not in wanted[kind]]
+        return [f"It also has rules ghr does not: {', '.join(sorted(names))}. Add them to ghr, "
+                "or remove them with ghr sync t3code --prune."] if names else []
 
     def owner_rules(self):
         """Read T3 Code's rules for `ghr owners import t3code`."""
         rules = []
-        for host, entry in (self.github(self.read()[1]).get("hosts") or {}).items():
+        for host, entry in self.github(self.read()[1])["hosts"].items():
             if entry.get("account"):
                 rules.append(("*", host, entry["account"]))
-            rules += [(owner, host, account) for owner, account in (entry.get("owners") or {}).items()]
+            rules += [(owner, host, account) for owner, account in entry["owners"].items()]
         return rules
 
 
@@ -183,16 +214,18 @@ class InstructionFile(Integration):
 
     def plan(self, prune=False):
         text = read_text(self.path()) or ""
-        block = f"{BLOCK_START}\n{INSTRUCTIONS}{BLOCK_END}\n"
+        newline = "\r\n" if "\r\n" in text else "\n"
+        block = f"{BLOCK_START}\n{INSTRUCTIONS}{BLOCK_END}\n".replace("\n", newline)
         if text.count(BLOCK_START) != text.count(BLOCK_END) or text.count(BLOCK_START) > 1:
             raise RouterError(f"The ghr block in {self.path()} is damaged. Remove its markers and run ghr sync again.")
         if BLOCK_START in text:
             head, rest = text.split(BLOCK_START, 1)
             if BLOCK_END not in rest:
                 raise RouterError(f"The ghr block in {self.path()} is damaged. Remove its markers and run ghr sync again.")
-            updated = head + block + rest.split(BLOCK_END, 1)[1].removeprefix("\n")
+            updated = head + block + rest.split(BLOCK_END, 1)[1].removeprefix(newline)
         else:
-            updated = text.rstrip("\n") + ("\n\n" if text.strip() else "") + block
+            gap = "" if not text else newline if text.endswith("\n") else newline * 2
+            updated = text + gap + block
         return {self.path(): updated} if updated != text else {}
 
 
@@ -233,14 +266,24 @@ def sync(names=(), dry_run=False, prune=False):
     for integration in chosen:
         if not integration.detected():
             raise RouterError(f"{integration.label} was not found at {integration.path()}.")
-        changed = []
-        for path, text in integration.plan(prune).items():
+        warnings = integration.warnings()  # Before writing, so a setting ghr cannot read stops the sync.
+        path = integration.path()
+        for attempt in range(3):
+            before = read_text(path)
+            changes = integration.plan(prune)
             real = os.path.realpath(path)
-            if real not in written:
-                written.add(real)
-                changed.append(str(path))
-                if not dry_run:
-                    write_atomic(path, text)
-        results.append({"name": integration.name, "changed": changed, "dry_run": dry_run,
-                        "warnings": integration.warnings()})
+            if real in written or not changes:
+                changes = {}
+            if changes and not dry_run:
+                try:
+                    write_atomic(path, changes[path], before)
+                except ChangedError:
+                    if attempt == 2:
+                        raise
+                    continue
+            break
+        if changes:
+            written.add(real)
+        results.append({"name": integration.name, "changed": [str(p) for p in changes], "dry_run": dry_run,
+                        "warnings": warnings})
     return results

@@ -32,7 +32,8 @@ class Sandbox(unittest.TestCase):
         self.environ.start()
         self.addCleanup(self.environ.stop)
         for key in (*core.TOKEN_VARS, "GHR_PINNED_PATH", "GHR_PINNED_HOST", "GHR_PINNED_ACCOUNT",
-                    "GHR_PINNED_REMOTES", "GHR_PINNED_OVERRIDE", "GIT_CONFIG_COUNT", "GHR_BYPASS",
+                    "GHR_PINNED_REMOTES", "GHR_PINNED_OVERRIDE", "GIT_CONFIG_COUNT", "GHR_BYPASS", "GHR_GH_TRIED",
+                    "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
                     "GHR_DEBUG", "GH_REPO", "GH_HOST", "T3CODE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_CONFIG_DIR"):
             os.environ.pop(key, None)
 

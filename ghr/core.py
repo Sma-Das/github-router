@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import functools
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,8 @@ class UnmappedError(RouterError):
 SHIM_MARKER = b"# ghr-shim"
 # GUI apps and services often start without Homebrew on PATH.
 FALLBACK_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin")
+# Git exports these to helpers and hooks. They can name another repository than the current folder.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")
 TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
 
@@ -45,17 +48,45 @@ def is_shim(path):
         return False
 
 
+def executables(name):
+    """Yield programs in PATH order. A relative entry would let a checkout supply its own."""
+    for folder in [*os.environ.get("PATH", "").split(os.pathsep), *FALLBACK_DIRS]:
+        candidate = os.path.join(folder, name)
+        if os.path.isabs(folder) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            yield candidate
+
+
+def tried_gh():
+    return [path for path in os.environ.get("GHR_GH_TRIED", "").split(os.pathsep) if path]
+
+
 def real_gh():
     """Find GitHub CLI itself, never the ghr shim that stands in front of it."""
-    for folder in [*os.environ.get("PATH", "").split(os.pathsep), *FALLBACK_DIRS]:
-        candidate = os.path.join(folder, "gh")
-        # A relative PATH entry would let a checkout supply its own gh.
-        if os.path.isabs(folder) and os.path.isfile(candidate) and os.access(candidate, os.X_OK) and not is_shim(candidate):
-            return candidate
-    raise RouterError("Could not find GitHub CLI. Install gh from https://cli.github.com.")
+    found = [path for path in executables("gh") if not is_shim(path)]
+    if not found:
+        raise RouterError("Could not find GitHub CLI. Install gh from https://cli.github.com.")
+    # Another wrapper may call the next gh on PATH, which is the shim again. Move past the ones already run.
+    tried = tried_gh()
+    return next((path for path in found if path not in tried), found[-1])
+
+
+def mark_tried(env, binary):
+    env["GHR_GH_TRIED"] = os.pathsep.join(dict.fromkeys([*tried_gh(), binary]))
+    return env
+
+
+def run_gh(*args):
+    """Run gh with its stored logins, ignoring tokens in the environment."""
+    binary = real_gh()
+    return capture([binary, *args], env=mark_tried(clean_env(), binary))
 
 
 def capture(command, cwd=None, env=None):
+    if not os.path.isabs(command[0]):
+        program = next(executables(command[0]), None)
+        if not program:
+            raise RouterError(f"Could not find {command[0]}. Install it, or add its folder to PATH.")
+        command = [program, *command[1:]]
     try:
         result = subprocess.run(command, cwd=cwd, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -164,7 +195,7 @@ def remote_target(path, name, host=None):
 
 
 def accounts():
-    result = capture([real_gh(), "auth", "status", "--json", "hosts"], env=clean_env())
+    result = run_gh("auth", "status", "--json", "hosts")
     try:
         hosts = json.loads(result.stdout)["hosts"]
         # Explicitly allowlist fields. Never relay token-bearing gh output to the UI.
@@ -177,21 +208,44 @@ def accounts():
 
 def token_for(host, account):
     validate_identity(host, account)
-    result = capture([real_gh(), "auth", "token", "--hostname", host, "--user", account], env=clean_env())
+    result = run_gh("auth", "token", "--hostname", host, "--user", account)
     token = result.stdout.strip()
     if result.returncode or not token or "\n" in token or "\r" in token:
         raise RouterError(f"No stored credential for {account} on {host}. Run gh auth login --hostname {host}.")
     return token
 
 
-def git(path, *args):
-    return capture(["git", "-C", str(path), *args])
+def git(path, *args, env=None):
+    return capture(["git", "-C", str(path), *args], env=env)
+
+
+def normalize_host(host):
+    """Use the name gh stores a login under: api.github.com and ssh.github.com are github.com."""
+    host = host.lower()
+    if host.endswith(".github.com"):
+        return "github.com"
+    if host.endswith(".ghe.com"):
+        return host[:-len(".ghe.com")].rsplit(".", 1)[-1] + ".ghe.com"
+    return host
+
+
+@functools.lru_cache(maxsize=None)
+def ssh_host(host):
+    """Resolve an SSH alias such as github-work, as gh does."""
+    if normalize_host(host) == "github.com" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host):
+        return normalize_host(host)
+    try:
+        output = capture(["ssh", "-G", "--", host]).stdout
+    except RouterError:
+        return normalize_host(host)
+    match = re.search(r"^hostname (\S+)$", output, re.MULTILINE)
+    return normalize_host(match[1] if match else host)
 
 
 def parse_remote(url):
     if "://" in url:
         parsed = urlsplit(url)
-        if parsed.scheme not in ("https", "ssh") or not parsed.hostname:
+        if parsed.scheme not in ("https", "http", "ssh", "git") or not parsed.hostname:
             return None
         host, path, protocol = parsed.hostname.lower(), parsed.path, parsed.scheme
     else:
@@ -202,20 +256,37 @@ def parse_remote(url):
     path = path.strip("/").removesuffix(".git")
     if len(path.split("/")) != 2 or any(p in ("", ".", "..") for p in path.split("/")):
         return None
+    host = ssh_host(host) if protocol == "ssh" else normalize_host(host)
     # Remote URLs can contain a PAT in userinfo. Return only routing metadata.
     return {"host": host, "repo": path, "protocol": protocol}
 
 
+def checkout_root(path, env):
+    result = git(path, "rev-parse", "--show-toplevel", env=env)
+    if not result.returncode:
+        return canonical(result.stdout.strip())
+    bare = git(path, "rev-parse", "--is-bare-repository", "--absolute-git-dir", env=env).stdout.splitlines()
+    return canonical(bare[1]) if len(bare) == 2 and bare[0] == "true" else None
+
+
 def repository(path):
-    root_result = git(path, "rev-parse", "--show-toplevel")
-    if root_result.returncode:
+    # During a clone, Git sets GIT_DIR to the new repository while the folder still belongs to another one.
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
+    root = checkout_root(path, env)
+    if root is None and os.environ.get("GIT_DIR"):
+        env = None
+        root = checkout_root(path, env)
+    if root is None:
         return None
-    root = canonical(root_result.stdout.strip())
+
+    def git(folder, *args):
+        return capture(["git", "-C", str(folder), *args], env=env)
+
     common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common_dir = canonical(common.stdout.strip()) if not common.returncode else root / ".git"
     # Linked worktrees inherit the mapping of their primary checkout.
     primary = common_dir.parent if common_dir.name == ".git" else root
-    remotes = []
+    remotes, unreadable = [], []
     names = git(root, "remote")
     for name in names.stdout.splitlines():
         for direction, flags in (("fetch", []), ("push", ["--push"])):
@@ -224,7 +295,10 @@ def repository(path):
                 remote = parse_remote(url)
                 if remote:
                     remotes.append(dict(remote, name=name, direction=direction))
-    return {"path": str(root), "primary": str(primary), "remotes": remotes}
+        if not any(remote["name"] == name for remote in remotes):
+            unreadable.append(name)
+    return {"path": str(root), "primary": str(primary), "remotes": remotes,
+            **({"unreadable": unreadable} if unreadable else {})}
 
 
 def is_within(path, parent):
@@ -324,7 +398,9 @@ def resolve(path, host=None, use_pin=False, target=None):
             # A symlink and its target can both be mapped. That is only ambiguous if the accounts differ.
             if len({m["account"] for m in choices}) != 1:
                 if target:
-                    raise RouterError(f"No account mapping for remote {target}. Use ghr map --repo {target} --account USER.")
+                    own = {normalize_repo(r["repo"]) for r in (repo or {}).get("remotes", []) if r["host"] == best[0]["host"]}
+                    # Nothing was said about a repository that is not one of this checkout's remotes.
+                    raise (RouterError if target in own else UnmappedError)(f"No account mapping for remote {target}. Use ghr map --repo {target} --account USER.")
                 raise RouterError("Select a remote-specific route with --remote NAME or --repo OWNER/REPO, or set a default folder route.")
             mapping = choices[0]
             if repo and repo["remotes"] and not any(r["host"] == mapping["host"] for r in repo["remotes"]):
@@ -463,7 +539,9 @@ def credential(action, stream, output):
         host = fields.get("host", "").lower()
         if fields.get("protocol") != "https":
             raise RouterError("ghr supports HTTPS Git authentication only.")
-        mapping = resolve(Path.cwd(), host, use_pin=True, target=fields.get("path"))
+        # Git LFS asks for OWNER/REPO.git/info/lfs. The repository is the first two parts.
+        target = "/".join(unquote(fields.get("path", "")).strip("/").split("/")[:2]) or None
+        mapping = resolve(Path.cwd(), host, use_pin=True, target=target)
         token = token_for(host, mapping["account"])
         output.write(f"username={mapping['account']}\npassword={token}\n\n")
         return 0

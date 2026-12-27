@@ -13,7 +13,7 @@ def check(name, level, detail, fix=None):
 
 def github_cli():
     path = core.real_gh()
-    output = core.capture([path, "--version"], env=core.clean_env()).stdout
+    output = core.run_gh("--version").stdout
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", output)
     if not match:
         return check("GitHub CLI", "warn", f"Could not read the version of {path}.")
@@ -87,7 +87,7 @@ def tools():
         try:
             rows.append(check(integration.label, "warn", "Its account rules differ from ghr's.", f"ghr sync {integration.name}")
                         if integration.plan() else check(integration.label, "ok", "Its account rules match ghr's."))
-            rows += [check(integration.label, "warn", text) for text in integration.warnings()]
+            rows += [check(integration.label, "warn", text) for text in [*integration.warnings(), *integration.extras()]]
         except RouterError as error:
             rows.append(check(integration.label, "fail", str(error)))
     return rows

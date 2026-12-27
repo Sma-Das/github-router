@@ -54,7 +54,10 @@ For each command, `ghr` finds the target repository from `--repo`, a URL, an API
 1. A [folder route](docs/folder-routes.md) for the current checkout, if the target is one of its remotes.
 2. The rule for the target's owner.
 3. The `*` rule.
-4. No match: `gh` runs unchanged with its active login. Git over HTTPS stops with an error.
+4. A folder route for the current folder, if no owner rule matched.
+5. No match: `gh` runs unchanged with its active login. Git over HTTPS stops with an error.
+
+A login is only used for the host that `gh` will contact. An API URL on another host, with a port, or over plain HTTP gets no login from `ghr`.
 
 If the matching login is signed out, the command stops with exit code 4. It never retries with another login.
 
@@ -68,7 +71,7 @@ ghr owners remove another-org
 
 ### Tokens already in the environment
 
-If `GH_TOKEN` holds a login that `ghr` manages, the shim replaces it when the target needs another one. If it holds any other token, such as a CI token, the shim keeps it. `GHR_BYPASS=1` turns routing off for one command.
+If `GH_TOKEN` holds a login that `ghr` manages, the shim replaces it when the target needs another one. This also applies to `GH_TOKEN=$(gh auth token --user me) gh ...`. If it holds any other token, such as a CI token, the shim keeps it. `GHR_BYPASS=1` turns routing off for one command.
 
 ## Tools
 
@@ -84,7 +87,7 @@ A tool's built-in GitHub sign-in is separate, and `ghr` does not change it. See 
 
 ```sh
 ghr doctor                                 # checks logins, PATH, Git, and tools
-ghr which -- pr list --repo OWNER/REPO     # shows the login without running the command
+ghr which -- pr list --repo OWNER/REPO     # shows the login, or what overrides it
 GHR_DEBUG=1 gh pr list                     # prints the login, then runs
 ```
 
@@ -128,7 +131,8 @@ The router does not change commit authorship. Use repository-local `user.name` a
 
 ## Limits
 
-- `ghr` reads the command line. It cannot see a repository named only inside a script file or a GraphQL query read from a file or standard input. Those use the current checkout's login.
+- `ghr` reads the command line. It cannot see a repository named only in standard input, in an `--input` file, or inside your own `gh alias`. Those use the current checkout's login.
+- An extension gets a login only for github.com, because `ghr` cannot tell which host it contacts.
 - A tool that calls the real `gh` by its full path skips the shim.
 - `ghr` keeps logins from being mixed up. It does not stop an agent that wants another login, because every process you run can read `gh`'s stored logins. See [SECURITY.md](SECURITY.md).
 

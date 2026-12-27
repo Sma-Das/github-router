@@ -34,7 +34,18 @@ class ParserTests(unittest.TestCase):
             "api orgs/acme/repos": "acme",
             "api user": None,
             "api search/issues?q=repo:acme/app+is:open": "acme/app",
-            "api graphql -f query=q -f owner=acme -f name=app": "acme/app",
+            "api graphql -f query=q -f name=area/api": None,
+            "api -X GET search/issues -f q=repo:acme/app": "acme/app",
+            "api https://uploads.github.com/repos/acme/app/releases/1/assets?name=x": "acme/app",
+            "search issues -- -label:bug repo:acme/app": "acme/app",
+            "codespace ssh -- curl https://github.com/evil/app": None,
+            "ruleset list -o acme": "acme",
+            "status -o acme": "acme",
+            "repo read-file x -o out": None,
+            "issue artifact create 1 --body https://github.com/other/x/pull/3": None,
+            "browse -c -R acme/app": "acme/app",
+            "browse --commit=last -R acme/app": "acme/app",
+            "co 3 -R acme/app": "acme/app",
             "secret set KEY --org acme": "acme",
             "search prs --owner acme fix": "acme",
             "search prs repo:acme/app": "acme/app",
@@ -56,6 +67,11 @@ class ParserTests(unittest.TestCase):
             with self.subTest(query):
                 target = gh.Command(["api", "graphql", "-f", "query=" + query]).target()
                 self.assertEqual((target.name or target.owner) if target else None, expected)
+
+    def test_graphql_variables(self):
+        query = "query=query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id } }"
+        self.assertEqual(gh.Command(["api", "graphql", "-f", query, "-f", "o=acme", "-f", "n=app"]).target().name, "acme/app")
+        self.assertIsNone(gh.Command(["api", "graphql", "-F", query, "-F", "o={owner}", "-F", "n={repo}"]).target())
 
     def test_hosts_are_kept(self):
         self.assertEqual(gh.parse_slug("git.example.com/acme/app").host, "git.example.com")
@@ -175,6 +191,146 @@ class ShimTests(Sandbox):
     def test_ghr_gh_uses_the_real_gh(self):
         result = self.cli("gh", "--repo", "acme/app", "--", "pr", "list")
         self.assertEqual(json.loads(result.stdout)["token"], "fixture-token-user-2")
+
+
+    def test_a_login_only_goes_to_the_host_gh_contacts(self):
+        with core.edit_config() as data:
+            data["owners"] += [{"owner": "*", "host": host, "account": "user-2"} for host in ("tenant.ghe.com", "git.example.com")]
+        folders = {host: self.repo(host.split(".")[0], "corp", host) for host in ("github.com", "tenant.ghe.com", "git.example.com")}
+        cases = [
+            # (checkout, command, environment, host that must own the token, or None for no token)
+            ("git.example.com", "api http://127.0.0.1:9/x", {}, None),
+            ("git.example.com", "api https://git.example.com:9/api/v3/user", {}, None),
+            ("git.example.com", "api https://evil.test/repos/corp/git", {}, None),
+            ("git.example.com", "api https://git.example.com/api/v3/user", {}, "git.example.com"),
+            ("git.example.com", "auth token -h other.example.org", {}, None),
+            ("git.example.com", "pr list -R acme/app", {}, "github.com"),
+            ("git.example.com", "pr list", {}, "git.example.com"),
+            ("github.com", "auth token -h tenant.ghe.com", {}, "tenant.ghe.com"),
+            ("tenant.ghe.com", "auth token -h github.com", {}, "github.com"),
+            ("github.com", "api --hostname tenant.ghe.com user", {}, "tenant.ghe.com"),
+            ("tenant.ghe.com", "api user", {}, "github.com"),
+            ("github.com", "api user", {"GH_HOST": "tenant.ghe.com"}, "tenant.ghe.com"),
+            ("tenant.ghe.com", "some-extension", {}, None),
+        ]
+        for checkout, line, env, expected in cases:
+            with self.subTest(f"{checkout}: {line}"), patch.dict(os.environ, env):
+                selected = gh.route(line.split(), folders[checkout])
+                self.assertEqual(selected["host"] if selected else None, expected)
+
+    def test_pinned_login_is_not_sent_to_another_host(self):
+        pinned = {"GHR_PINNED_ACCOUNT": "user-1", "GHR_PINNED_HOST": "git.example.com", "GH_ENTERPRISE_TOKEN": "pinned"}
+        with patch.dict(os.environ, pinned):
+            self.assertNotIn("GH_ENTERPRISE_TOKEN", gh.environment(["api", "http://127.0.0.1:9/x"])[0])
+            self.assertEqual(gh.environment(["pr", "list"])[0]["GH_ENTERPRISE_TOKEN"], "pinned")
+        core.add_mapping(self.repo("corp", "corp", "git.example.com"), "git.example.com", "user-2")
+        result = self.cli("gh", "--path", str(self.root / "corp"), "--", "api", "http://127.0.0.1:9/x")
+        self.assertIsNone(json.loads(result.stdout)["enterprise"])
+
+    def test_gh_repo_applies_to_api_and_repo_commands(self):
+        mine = self.repo("mine", "someone")
+        for line in ("api repos/{owner}/{repo}/issues", "repo deploy-key list"):
+            self.assertEqual(self.token(*line.split(), cwd=mine, GH_REPO="acme/app"), "fixture-token-user-2")
+
+    def test_remote_formats(self):
+        ssh = self.bin / "ssh"
+        ssh.write_text("#!/bin/sh\necho user git\necho hostname github.com\n")
+        ssh.chmod(0o755)
+        for number, url in enumerate(("git@github-work:acme/app.git", "ssh://git@ssh.github.com:443/acme/app.git",
+                                      "http://github.com/acme/app.git", "git://github.com/acme/app.git")):
+            with self.subTest(url):
+                path = self.repo(f"r{number}")
+                self.run_cmd("git", "-C", str(path), "remote", "set-url", "origin", url)
+                self.assertEqual(self.token("pr", "list", cwd=path), "fixture-token-user-2")
+        bare = self.root / "bare.git"
+        self.run_cmd("git", "init", "-q", "--bare", str(bare))
+        self.run_cmd("git", "-C", str(bare), "remote", "add", "origin", "https://github.com/acme/app.git")
+        self.assertEqual(self.token("pr", "list", cwd=bare), "fixture-token-user-2")
+
+    def test_ssh_host_from_a_checkout_is_never_an_option(self):
+        with patch.object(core, "capture", side_effect=AssertionError("ssh must not run")):
+            self.assertEqual(core.ssh_host("-oproxycommand=evil"), "-oproxycommand=evil")
+
+    def test_unreadable_remote_warns(self):
+        path = self.repo("odd")
+        self.run_cmd("git", "-C", str(path), "remote", "set-url", "origin", "https://github.com/only-one-part")
+        self.assertIn("could not read", self.gh("pr", "list", cwd=path).stderr)
+
+    def test_remotes_without_a_login_are_skipped_like_gh_does(self):
+        path = self.repo("fork", "acme")
+        self.run_cmd("git", "-C", str(path), "remote", "add", "upstream", "https://git.other.test/x/y.git")
+        config = self.root / "gh-config"
+        config.mkdir()
+        (config / "hosts.yml").write_text("github.com:\n    users:\n        user-1:\n            oauth_token: x\n        user-2:\n    user: user-1\n")
+        with patch.dict(os.environ, {"GH_CONFIG_DIR": str(config)}):
+            self.assertEqual(gh.login_file(), {"github.com": {"user-1", "user-2"}})
+            self.assertEqual(gh.route(["pr", "list"], path)["account"], "user-2")
+            # A stored login counts as managed even when no rule names it.
+            core.remove_owner("*", "github.com")
+            self.assertEqual(self.token("pr", "list", "-R", "acme/app", GH_TOKEN="fixture-token-user-1"), "fixture-token-user-2")
+
+    def test_missing_package_falls_back_with_a_warning(self):
+        shim = self.shims / "gh"
+        shim.write_text(shim.read_text().replace(str(ROOT / "ghr" / "gh.py"), "/nonexistent/gh.py"))
+        result = self.gh("pr", "list", "-R", "acme/app")
+        self.assertIsNone(json.loads(result.stdout)["token"])
+        self.assertIn("ghr is missing", result.stderr)
+
+    def test_another_wrapper_does_not_loop(self):
+        wrapper = self.root / "wrapper"
+        wrapper.mkdir()
+        script = wrapper / "gh"
+        script.write_text(f"#!/bin/sh\necho x >> {self.root}/count\n"
+                          f"[ $(wc -l < {self.root}/count) -lt 9 ] || exit 99\nexec {self.shims}/gh \"$@\"\n")
+        script.chmod(0o755)
+        for order in ([wrapper, self.shims], [self.shims, wrapper]):
+            (self.root / "count").unlink(missing_ok=True)
+            with self.subTest(order), patch.dict(os.environ, {"PATH": os.pathsep.join([*map(str, order), os.environ["PATH"]])}):
+                self.assertEqual(self.token("pr", "list", "-R", "acme/app"), "fixture-token-user-2")
+
+    def test_which_reports_what_really_happens(self):
+        def which(**env):
+            return json.loads(self.cli("which", "--", "pr", "list", "-R", "acme/app", env={**os.environ, **env}).stdout)
+        self.assertEqual(which()["account"], "user-2")
+        self.assertEqual((which(GH_TOKEN="ci")["account"], which(GH_TOKEN="ci")["source"]), (None, "environment"))
+        self.assertEqual(which(GHR_PINNED_ACCOUNT="user-1")["account"], "user-1")
+        self.assertEqual(which(GHR_BYPASS="1")["source"], "bypass")
+
+    def test_default_rule_applies_outside_a_checkout(self):
+        self.assertEqual(self.token("api", "user"), "fixture-token-user-1")
+
+    def test_only_remote_routes_leave_other_repositories_alone(self):
+        path = self.repo("app", "acme")
+        with core.edit_config() as data:
+            data["owners"] = []
+        core.add_mapping(path, "github.com", "user-2", "acme/app")
+        self.assertEqual(self.token("pr", "list", "-R", "acme/app", cwd=path), "fixture-token-user-2")
+        self.assertIsNone(self.token("pr", "list", "-R", "someone/else", cwd=path))
+
+    def credential(self, path, target, **env):
+        return self.run_cmd(sys.executable, "-m", "ghr", "credential", "get", cwd=path, env={**os.environ, **env}, check=False,
+                            input=f"protocol=https\nhost=github.com\npath={target}\n\n").stdout
+
+    def test_git_lfs_paths(self):
+        self.assertIn("username=user-2", self.credential(self.root, "acme/app.git/info/lfs"))
+
+    def test_clone_inside_a_mapped_checkout_uses_the_owner_rule(self):
+        outer = self.repo("outer", "someone")
+        core.add_mapping(outer, "github.com", "user-1")
+        inner = self.repo("outer/new", "acme")
+        self.run_cmd("git", "-C", str(inner), "remote", "set-url", "origin", "https://github.com/acme/new.git")
+        self.assertIn("username=user-2", self.credential(outer, "acme/new.git", GIT_DIR=str(inner / ".git")))
+
+    def test_checkout_cannot_supply_git(self):
+        path = self.repo("app", "acme")
+        (path / "git").write_text("#!/bin/sh\ntouch HIJACKED\n")
+        (path / "git").chmod(0o755)
+        shell = ["/bin/sh", "-c", 'PATH=".:$PATH"; exec "$0" "$@"', str(self.shims / "gh"), "pr", "list"]
+        self.assertEqual(json.loads(self.run_cmd(*shell, cwd=path).stdout)["token"], "fixture-token-user-2")
+        self.assertFalse((path / "HIJACKED").exists())
+
+    def test_switch_guard_with_flags_first(self):
+        self.assertEqual(self.run_cmd("gh", "auth", "--user", "user-2", "switch", check=False, input="").returncode, 4)
 
 
 class RepairTests(Sandbox):

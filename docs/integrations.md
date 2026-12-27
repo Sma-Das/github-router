@@ -22,7 +22,7 @@ ghr sync claude-code      # an instruction file, only when you name it
 | Owner rule | `owners` |
 | Route for one remote, if every checkout agrees | `repositories` |
 
-Folder routes have no equivalent there, so `ghr` does not copy them. Rules you added in T3 Code stay unless you pass `--prune`. To start from the rules you already have there, run `ghr owners import t3code`.
+Folder routes have no equivalent there, so `ghr` does not copy them. Rules you added in T3 Code stay, and `ghr doctor` lists them. Pass `--prune` to remove them. If T3 Code saves its settings during a sync, `ghr` reads them again and retries. To start from the rules you already have there, run `ghr owners import t3code`.
 
 A token or sign-in saved in T3 Code overrides these rules. `ghr sync` and `ghr doctor` warn about it, and you remove it in Settings > Source control & issues.
 
@@ -65,6 +65,6 @@ Rules for `plan`:
 - Do not write. `sync` handles dry runs, atomic writes, file modes, and symlinks.
 - Keep every setting you do not own, and return `{}` when nothing changes.
 - Raise `RouterError` if you do not recognize the format.
-- Never read, copy, or print a token.
+- Never copy or print a token.
 
 Add tests for those four points in `tests/test_integrations.py`. For a tool that reads a Markdown file, an `InstructionFile(...)` entry is enough.

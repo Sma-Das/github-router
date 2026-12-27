@@ -2,6 +2,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from ghr import core, doctor, gh, integrations
 from support import Sandbox
@@ -60,7 +61,9 @@ class IntegrationTests(Sandbox):
 
     def test_unknown_t3_format_is_never_overwritten(self):
         self.rules()
-        for text in ("{broken", "[]", '{"sourceControlHosts": []}', '{"sourceControlHosts": {"github": {"hosts": {"github.com": 1}}}}'):
+        for text in ("{broken", "[]", '{"sourceControlHosts": []}', '{"sourceControlHosts": {"github": {"hosts": {"github.com": 1}}}}',
+                     '{"sourceControlHosts": {"github": {"hosts": []}}}', '{"sourceControlHosts": {"github": {"tokens": ["x"]}}}',
+                     '{"sourceControlHosts": {"github": {"hosts": {"github.com": {"owners": ["x"]}}}}}'):
             with self.subTest(text):
                 self.settings.write_text(text)
                 with self.assertRaises(core.RouterError):
@@ -73,6 +76,61 @@ class IntegrationTests(Sandbox):
         result = self.cli("sync").stdout
         self.assertIn("overrides account rules", result)
         self.assertNotIn("SECRET", result)
+
+    def test_t3_null_sections_are_filled(self):
+        self.write({"sourceControlHosts": {"github": {"hosts": None}}})
+        self.rules()
+        integrations.sync()
+        self.assertEqual(self.read()["sourceControlHosts"]["github"]["hosts"]["github.com"]["account"], "user-1")
+
+    def test_t3_drops_a_repository_rule_that_ghr_no_longer_needs(self):
+        self.write({})
+        self.rules()
+        path = self.repo("app", "acme")
+        for account, expected in (("user-1", {"acme/app": "user-1"}), ("user-2", {})):
+            core.add_mapping(path, "github.com", account, "acme/app")
+            integrations.sync()
+            host = self.read()["sourceControlHosts"]["github"]["hosts"]["github.com"]
+            self.assertEqual(host.get("repositories", {}), expected)
+
+    def test_doctor_reports_rules_only_t3_has(self):
+        self.write({"sourceControlHosts": {"github": {"hosts": {"github.com": {"owners": {"extra": "user-2"}}}}}})
+        self.rules()
+        integrations.sync()
+        self.assertTrue(any("extra" in row["detail"] for row in doctor.run()))
+
+    def test_concurrent_t3_edit_is_kept(self):
+        self.write({"theme": "dark"})
+        self.rules()
+        original, edits = integrations.T3Code.plan, []
+
+        def plan(tool, prune=False):
+            result = original(tool, prune)
+            if not edits:
+                edits.append(1)
+                self.write({"theme": "light"})  # T3 Code saves between ghr's read and write.
+            return result
+        with patch.object(integrations.T3Code, "plan", plan):
+            integrations.sync()
+        self.assertEqual(self.read()["theme"], "light")
+        self.assertIn("sourceControlHosts", self.read())
+
+    def test_instruction_file_keeps_line_endings_and_blank_lines(self):
+        (self.home / ".codex").mkdir()
+        path = self.home / ".codex" / "AGENTS.md"
+        path.write_bytes(b"# Mine\r\n\r\n\r\n")
+        integrations.sync(["codex"])
+        data = path.read_bytes()
+        self.assertTrue(data.startswith(b"# Mine\r\n\r\n\r\n"))
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+        self.assertEqual(integrations.sync(["codex"])[0]["changed"], [])
+
+    def test_init_checks_every_step_before_changing_anything(self):
+        self.settings.write_text("{broken")
+        self.assertEqual(self.cli("init", "--default", "user-1", check=False).returncode, 1)
+        self.write({})
+        self.assertEqual(self.cli("init", "--default", "user-1", "--shim-dir", str(self.bin), check=False).returncode, 1)
+        self.assertEqual(core.read_config().get("owners", []), [])
 
     def test_import_from_t3(self):
         self.write({"sourceControlHosts": {"github": {"hosts": {"github.com": {"account": "user-1", "owners": {"acme": "user-2"}}}}}})

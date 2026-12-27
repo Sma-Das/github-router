@@ -5,13 +5,16 @@ Report a vulnerability through [a private advisory](https://github.com/Sma-Das/g
 ## What ghr protects
 
 - **Tokens stay with GitHub CLI.** `ghr` asks `gh auth token` for one when a command needs it. It writes no token to its config, output, logs, or dashboard.
-- **A missing login stops the command.** `ghr` does not fall back to another login.
-- **A checkout cannot run code through ghr.** The shim and the Git helper start Python in isolated mode, so Python files in a repository are not imported. `ghr` also ignores relative PATH entries when it looks for `gh`.
+- **A login goes only to its own host.** `ghr` works out which host `gh` will contact and sets a token only for that host.
+- **A missing login stops the command.** `ghr` does not fall back to another login. If `ghr` itself is gone and only the shim is left, `gh` runs with its active login and prints a warning.
+- **A checkout cannot run code through ghr.** The shim and the Git helper start Python in isolated mode, so Python files in a repository are not imported. `ghr` also ignores relative PATH entries when it looks for `gh`, `git`, and `ssh`.
 - **The dashboard listens on loopback only** and requires a session key. See [docs/dashboard.md](docs/dashboard.md).
 
 ## What it does not protect
 
 `ghr` prevents mistakes between logins. It is not a sandbox. Any process that runs as you can call `gh auth token --user NAME` and read every stored login. To keep an agent away from an account, run it as another system user or in a container.
+
+Git passes a working login to every credential helper in the list. `ghr setup` clears that list for the host. If a checkout adds another helper later, such as `store`, that helper can save the token to disk.
 
 A routed command receives its token in the environment, as `gh` documents. Child processes of that command, such as `gh` extensions and pagers, can read it.
 
