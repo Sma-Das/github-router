@@ -1,5 +1,7 @@
 # GitHub account router
 
+This package is the `ghr` CLI and compatible paired-computer service in [AccountDeck](../../README.md). Run the checkout and development commands below from `packages/github-router`. The React app at the repository root is the combined interface.
+
 [Try the interactive demo](https://github-account-router-demo.vercel.app) · [Automatic setup guide](setup.md)
 
 ## Set it up with your coding agent
@@ -8,7 +10,7 @@ Give this prompt to a coding agent with terminal access to the machine where you
 
 ```text
 Set up GitHub account router on this machine. Fetch and follow:
-https://raw.githubusercontent.com/Sma-Das/multi-github-account/main/setup.md
+https://raw.githubusercontent.com/Sma-Das/AccountDeck/main/packages/github-router/setup.md
 
 Install ghr, discover my signed-in GitHub accounts and workspace repositories,
 map my chosen folders to the right accounts, configure HTTPS Git routing,
@@ -58,8 +60,8 @@ Requires macOS or Linux, Python 3.9+, Git 2.31+, and a current [GitHub CLI](http
 This repository also works as a custom Homebrew tap when you supply its URL:
 
 ```sh
-brew tap Sma-Das/multi-github-account https://github.com/Sma-Das/multi-github-account.git
-brew install --HEAD Sma-Das/multi-github-account/ghr
+brew tap Sma-Das/accountdeck https://github.com/Sma-Das/AccountDeck.git
+brew install --HEAD Sma-Das/accountdeck/ghr
 ```
 
 The HEAD formula installs the Python CLI, dashboard assets, and the `gh` dependency. It installs from `main`; there is no versioned release or Homebrew Core entry yet.
@@ -78,10 +80,10 @@ You can also use `pipx install .` if you already use pipx. Examples below assume
 Install directly from this repository with pipx:
 
 ```sh
-pipx install git+https://github.com/Sma-Das/multi-github-account.git
+pipx install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
 ```
 
-For a versioned Homebrew release, add a tagged source archive URL and its SHA-256 to `Formula/ghr.rb`. Test it with `brew test ghr` before publishing.
+For a versioned Homebrew release, add a tagged source archive URL and its SHA-256 to the root `Formula/ghr.rb`. Test it with `brew test ghr` before publishing.
 
 ## Set up your accounts and folders
 
@@ -208,7 +210,7 @@ The dashboard opens on `http://127.0.0.1:8765`. It shows stored accounts and fol
 
 The route dialog has an optional `OWNER/REPO` field for remote-specific bindings. Repository scan cards let you choose the folder default or an individual remote target, and show each remote's assigned account.
 
-The server binds only to loopback. API requests require a random per-session bearer secret carried in the launch URL's fragment. The page removes the fragment and stores the dashboard session in that tab. The API rejects cross-origin requests and unexpected Host headers. GitHub tokens are never sent to the dashboard, written to its config, or returned by its account-list endpoint. No external scripts, styles, fonts, or analytics are loaded.
+The server binds only to loopback. Open its session URL once to pair a browser. The page exchanges the fragment secret for an HttpOnly, SameSite browser cookie, then uses that cookie for API requests. The plain dashboard URL works across tabs and browser restarts. Browser sessions expire after 30 days without use and renew when used. HTTPS cookies are Secure. The API rejects cross-origin requests and unexpected Host headers. GitHub tokens are never sent to the dashboard, written to its config, or returned by its account-list endpoint. No external scripts, styles, fonts, or analytics are loaded.
 
 Use `ghr ui --no-browser --port 8766` for another port, or `--port 0` for an available port. Stop with Ctrl-C. The dashboard session URL authorizes mapping changes on the hosting machine.
 
@@ -228,9 +230,9 @@ In another terminal on that same machine:
 tailscale serve --bg http://127.0.0.1:8765
 ```
 
-If Serve is disabled, Tailscale prints a link to enable it for your tailnet. Open the HTTPS session URL printed by `ghr ui` on your other device. Include its fragment, which contains the dashboard session secret. The other device must be connected to the tailnet and allowed to reach the hosting machine.
+If Serve is disabled, Tailscale prints a link to enable it for your tailnet. Open the full HTTPS session URL printed by `ghr ui` once in each browser, then bookmark the plain HTTPS URL. The other device must be connected to the tailnet and allowed to reach the hosting machine. Use `--persistent-session` so paired browsers remain connected after dashboard restarts; without it, a restart requires pairing again. Clearing cookies or using a new private browsing session also requires pairing.
 
-`--public-url` adds one exact trusted HTTPS origin and host. The backend still binds only to loopback, still checks its session secret, and does not trust arbitrary forwarded headers. Tailscale Serve limits network access to your tailnet.
+`--public-url` adds one exact trusted HTTPS origin and host. The backend still binds only to loopback and requires a valid bearer secret or browser cookie. Browser writes require the exact dashboard origin. Cookies are signed by the dashboard session key and scoped to their origin; rotating the key invalidates them. The backend does not trust arbitrary forwarded headers. Tailscale Serve limits network access to your tailnet.
 
 Stop this Serve endpoint with `tailscale serve --https=443 off`. Mapping changes apply to folders and accounts on the hosting machine.
 
@@ -304,7 +306,7 @@ The setup command replaces that host's previous helper list. Restore any custom 
 ```sh
 python3 -m unittest discover -s tests -v
 node --check ghr/web/app.js
-ruby -c Formula/ghr.rb
+ruby -c ../../Formula/ghr.rb
 ```
 
 Tests invoke the real Git credential protocol with an offline `gh` fixture. They exercise concurrent account selection, ambient-token removal, linked worktrees, process pinning, concurrent mapping writes, enterprise tokens, and dashboard authorization. They do not contact GitHub or push real branches.
@@ -321,7 +323,7 @@ python3 -m http.server 8877 --bind 127.0.0.1 --directory demo/dist
 
 Open `http://127.0.0.1:8877` to preview it. `scripts/build-demo.mjs` copies only the public UI assets and adds `demo/demo.js`, the mock API and sample data. The generated `demo/dist` directory is ignored by Git.
 
-To deploy from the repository root with your own Vercel account:
+To deploy from this package directory with your own Vercel account:
 
 ```sh
 vercel --prod
@@ -329,7 +331,7 @@ vercel --prod
 
 `vercel.json` configures the static build and output directory. The demo's Content Security Policy disallows network API connections. The local Python dashboard continues to use its authenticated API.
 
-For automatic deployments, connect the Vercel project to your GitHub repository with `vercel git connect https://github.com/YOUR-USER/YOUR-REPO`. This project's hosted demo is connected to `Sma-Das/multi-github-account`, with production deployments following `main`.
+For automatic deployments, connect the Vercel project to your GitHub repository with `vercel git connect https://github.com/YOUR-USER/YOUR-REPO`. This project's hosted demo is connected to `Sma-Das/multi-github-account`, which is now archived. This demo deployment is separate from AccountDeck.
 
 ## Related work
 

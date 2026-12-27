@@ -6,9 +6,9 @@ Use the user's existing account and folder choices. Ask for missing choices when
 
 ## 1. Inspect the machine
 
-Check the operating system and whether `ghr`, `gh`, Git, Homebrew, Python, pipx, and Tailscale are available. Reuse an existing working installation. Read the [README](https://github.com/Sma-Das/multi-github-account/blob/main/README.md) for the current commands and behavior.
+Check the operating system and whether `ghr`, `gh`, Git, Homebrew, Python, pipx, and Tailscale are available. Reuse an existing working installation. Read the [README](https://github.com/Sma-Das/AccountDeck/blob/main/packages/github-router/README.md) for the current commands and behavior.
 
-For SSH setup, inspect the effective SSH configuration and use the user's exact alias. An alias such as `sma.local` may map to a LAN address, another username, and a specific identity file. On macOS, include Homebrew's binary directory in the command environment. Keychain credentials can be available in the logged-in GUI session while unavailable over SSH; run the dashboard and seeding service in that user's GUI launchd domain when that is the case.
+For SSH setup, inspect the effective SSH configuration and use the user's exact alias. An alias such as `work-mac.local` may map to a LAN address, another username, and a specific identity file. On macOS, include Homebrew's binary directory in the command environment. Keychain credentials can be available in the logged-in GUI session while unavailable over SSH; run the dashboard and seeding service in that user's GUI launchd domain when that is the case.
 
 If the user already supplied workspace folders, scan those. Otherwise, look for existing workspace folders such as `~/GitHub`, `~/Projects`, or `~/work`, and ask which ones they want managed. Keep discovery within those folders.
 
@@ -17,20 +17,20 @@ If the user already supplied workspace folders, scan those. Otherwise, look for 
 Prefer Homebrew when it is already installed:
 
 ```sh
-brew tap Sma-Das/multi-github-account https://github.com/Sma-Das/multi-github-account.git
-brew install --HEAD Sma-Das/multi-github-account/ghr
+brew tap Sma-Das/accountdeck https://github.com/Sma-Das/AccountDeck.git
+brew install --HEAD Sma-Das/accountdeck/ghr
 ```
 
 The formula installs GitHub CLI and Python as dependencies. If `ghr` is already installed through this tap but lacks the needed commands, update it with:
 
 ```sh
-brew upgrade --fetch-HEAD Sma-Das/multi-github-account/ghr
+brew upgrade --fetch-HEAD Sma-Das/accountdeck/ghr
 ```
 
 If Homebrew is unavailable and pipx is installed, use:
 
 ```sh
-pipx install git+https://github.com/Sma-Das/multi-github-account.git
+pipx install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
 ```
 
 For an existing pipx installation, use `pipx upgrade github-account-router`. Ensure pipx's executable directory is on PATH for the current session as well as future shells.
@@ -39,7 +39,7 @@ If neither installer is available, use an existing Python 3.9+ to create a virtu
 
 ```sh
 python3 -m venv "$HOME/.local/share/ghr/venv"
-"$HOME/.local/share/ghr/venv/bin/python" -m pip install git+https://github.com/Sma-Das/multi-github-account.git
+"$HOME/.local/share/ghr/venv/bin/python" -m pip install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
 ```
 
 Use that environment's `bin/ghr` executable in subsequent commands, or add a launcher in the user's executable directory. Install GitHub CLI using the operating system's supported package manager if it is missing. Git 2.31+ is required.
@@ -163,7 +163,7 @@ Each process has one selected account and host. An operation targeting another a
 
 Configured Git remotes can use different identities inside one wrapped agent. For API operations in migration checkouts, give the agent `ghr gh --path REPO --remote NAME -- SUBCOMMAND` commands. A temporary `--account USER` override selects an account for just that process and does not rewrite its saved routes.
 
-Use [docs/agent-instructions.md](https://github.com/Sma-Das/multi-github-account/blob/main/docs/agent-instructions.md) as the text for the user's existing repository-level agent instructions. Merge the relevant instructions into that file if the user wants automatic routing for agents already launched elsewhere.
+Use [docs/agent-instructions.md](https://github.com/Sma-Das/AccountDeck/blob/main/packages/github-router/docs/agent-instructions.md) as the text for the user's existing repository-level agent instructions. Merge the relevant instructions into that file if the user wants automatic routing for agents already launched elsewhere.
 
 Finish with a short report containing:
 
