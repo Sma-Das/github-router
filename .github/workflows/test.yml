@@ -11,9 +11,14 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ['3.9', '3.13', '3.14']
+        python: ['3.13', '3.14']
+        include:
+          # The newest Ubuntu image has no Python 3.9 build.
+          - { os: ubuntu-24.04, python: '3.9' }
+          - { os: macos-latest, python: '3.9' }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,7 +49,7 @@ jobs:
         run: |
           git switch -c formula-test
           brew tap-new --no-git local/ghr
-          sed "s#https://github.com/Sma-Das/github-router.git\", branch: \"main\"#file://$PWD\", branch: \"formula-test\"#" \
+          sed "s#https://github.com/Sma-Das/github-router.git\", branch: \"main\"#file://$PWD\", using: :git, branch: \"formula-test\"#" \
             Formula/ghr.rb > "$(brew --repository local/ghr)/Formula/ghr.rb"
           grep 'head "file://' "$(brew --repository local/ghr)/Formula/ghr.rb"
           brew install --HEAD local/ghr/ghr
