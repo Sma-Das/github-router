@@ -12,6 +12,7 @@ Computers have independent account stores and folder paths. Use `ghr machines li
 - A migration checkout may use multiple accounts. Use `ghr gh --path REPO --remote SOURCE_OR_DESTINATION -- SUBCOMMAND` to select both the API account and repository. Ordinary HTTPS Git operations use the account assigned to the actual remote URL.
 - Use `--repo OWNER/REPO` for a remote with different fetch/push URLs. Use `ghr exec --path REPO --account USER -- COMMAND` for a temporary explicit account override.
 - Never run `gh auth switch`. Do not perform shared account management inside concurrent agents.
-- If no mapping exists, ask the user to map the repository with `ghr map REPO --account USER`. Do not guess from the repository owner or retry with another account.
+- To target a repository from any folder, use `ghr gh --repo OWNER/REPO -- SUBCOMMAND`. The user's owner rules (`ghr owners list`) pick the account.
+- If no mapping or owner rule exists, ask the user to add one with `ghr map REPO --account USER` or `ghr owners set OWNER --account USER`. Do not guess the account or retry with another one.
 - SSH remotes use SSH keys, not this HTTPS credential helper.
 - Use a separate branch and worktree for each agent modifying the same repository.

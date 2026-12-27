@@ -49,7 +49,7 @@ The demo is a static Vercel deployment. It shares the local dashboard's UI but u
 2. `ghr exec` starts each agent with its own `GH_TOKEN`, or `GH_ENTERPRISE_TOKEN`, and process-local Git helper configuration.
 3. `ghr gh` runs GitHub CLI commands with the same folder-based selection.
 
-Repository owners do not determine the login automatically. A repo might belong to an organization, or both accounts might have access. The mapping is explicit.
+Repository owners do not determine the login unless you say so. A repo might belong to an organization, or both accounts might have access. Map folders, or add explicit [owner rules](#owner-rules).
 
 ## Install
 
@@ -112,6 +112,23 @@ The longest matching folder path wins. An explicit repository mapping overrides 
 Linked Git worktrees inherit the route of their primary checkout, including worktrees in `/tmp`. You can map a worktree explicitly to override that inheritance.
 
 Mappings contain only paths, hostnames, and account names. They live in `~/.config/ghr/config.json`, or `$XDG_CONFIG_HOME/ghr/config.json`. Set `GHR_CONFIG` to use another file. Updates use a lock and atomic replacement so simultaneous UI and CLI changes do not lose mappings.
+
+### Owner rules
+
+Owner rules pick the account when no folder mapping applies, so new clones and `/tmp` checkouts work without a mapping:
+
+```sh
+ghr owners set my-company --account user-2
+ghr owners set '*' --account user-1
+ghr owners list
+ghr owners remove my-company
+```
+
+`*` covers every owner without its own rule. Leave it out to keep unlisted owners stopping with a mapping error.
+
+A folder mapping still wins for the checkout's own remotes. An owner rule decides when `--repo OWNER/REPO` names a repository that is not one of those remotes, so `ghr gh --repo my-company/app -- pr list` works from any folder. If a checkout's remotes use different accounts, select one with `--remote` or `--repo`.
+
+Owner rules are stored in the same config file and managed from the CLI. The dashboard keeps them but does not show them.
 
 ### Enable ordinary Git commands
 
@@ -196,7 +213,7 @@ For agents launched outside this wrapper, put the instructions in `docs/agent-in
 
 ### Account scope
 
-An agent launched with `ghr exec` has one selected account and host. Launch separate processes for repositories with different accounts. The Git helper stops if that process targets an unrelated checkout on the routed host. If an agent operates on another repo using `git -C`, `gh --repo`, `GH_REPO`, or by changing directories, run that operation through a new `ghr exec --path TARGET` or `ghr gh --path TARGET` with an explicit mapping. Folder selection takes precedence over repository ownership.
+An agent launched with `ghr exec` has one selected account and host. Launch separate processes for repositories with different accounts. The Git helper stops if that process targets an unrelated checkout on the routed host. If an agent operates on another repo using `git -C`, `gh --repo`, `GH_REPO`, or by changing directories, run that operation through a new `ghr exec --path TARGET` or `ghr gh --path TARGET` with an explicit mapping. Folder mappings take precedence over owner rules for the checkout's own remotes.
 
 Do not call `gh auth switch`, `login`, `logout`, or `setup-git` inside concurrent agents. Manage sign-ins directly with `gh` before launching agents. `ghr gh` rejects these account-management commands.
 

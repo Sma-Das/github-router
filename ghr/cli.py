@@ -5,8 +5,8 @@ import sys
 from urllib.parse import urlencode
 
 from . import __version__
-from .core import (RouterError, accounts, add_mapping, canonical, credential,
-                   process_env, read_config, remote_target, remove_mapping, repository,
+from .core import (RouterError, accounts, add_mapping, add_owner, canonical, credential,
+                   process_env, read_config, remote_target, remove_mapping, remove_owner, repository,
                    resolve, scan, setup_helper, normalize_repo, validate_identity)
 from .machines import add_machine, list_machines, remote_request, remove_machine
 
@@ -26,6 +26,15 @@ def main(argv=None):
     group = mapping.add_mutually_exclusive_group()
     group.add_argument("--remote", help="Bind the account to a named remote's repository")
     group.add_argument("--repo", help="Bind the account to an exact OWNER/REPO target")
+    owners = sub.add_parser("owners", help="Choose accounts by repository owner when no folder mapping applies")
+    owner_commands = owners.add_subparsers(dest="owner_action", required=True)
+    owner_commands.add_parser("list")
+    for name in ("set", "remove"):
+        command = owner_commands.add_parser(name)
+        command.add_argument("owner", help="Repository owner, or '*' for every other owner")
+        command.add_argument("--host", default="github.com")
+        if name == "set":
+            command.add_argument("--account", required=True)
     unmap = sub.add_parser("unmap", help="Remove a folder mapping")
     unmap.add_argument("path", nargs="?", default=".")
     unmap.add_argument("--machine")
@@ -103,6 +112,14 @@ def main(argv=None):
             result = accounts()
         elif args.command == "list":
             result = read_config()["mappings"]
+        elif args.command == "owners":
+            if args.owner_action == "set":
+                result = add_owner(args.owner, args.host, args.account)
+            elif args.owner_action == "remove":
+                remove_owner(args.owner, args.host)
+                result = {"removed": args.owner, "host": args.host}
+            else:
+                result = read_config().get("owners", [])
         elif args.command == "map":
             host, target = remote_target(args.path, args.remote, args.host) if args.remote else (args.host or "github.com", args.repo)
             result = add_mapping(args.path, host, args.account, target)

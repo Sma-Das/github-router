@@ -69,6 +69,13 @@ def read_config():
         validate_identity(mapping["host"], mapping["account"])
         if "repo" in mapping:
             mapping["repo"] = normalize_repo(mapping["repo"])
+    if not isinstance(data.get("owners", []), list):
+        raise RouterError("Unsupported ghr config format.")
+    for rule in data.get("owners", []):
+        if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str) for k in ("owner", "host", "account")):
+            raise RouterError("Invalid owner rule in ghr config.")
+        validate_identity(rule["host"], rule["account"])
+        rule["owner"] = normalize_owner(rule["owner"])
     return data
 
 
@@ -109,6 +116,13 @@ def normalize_repo(value):
     if (not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", value)
             or any(part in (".", "..") for part in value.split("/"))):
         raise RouterError("Use a remote repository in OWNER/REPO format.")
+    return value
+
+
+def normalize_owner(value):
+    value = value.strip().lower()
+    if value != "*" and not re.fullmatch(r"[a-z0-9_][a-z0-9_-]*", value):
+        raise RouterError("Use a repository owner such as my-org, or '*' for every other owner.")
     return value
 
 
@@ -196,6 +210,35 @@ def is_within(path, parent):
         return False
 
 
+def owner_account(owners, host, target):
+    """Return the login an owner rule selects for OWNER/REPO, or None."""
+    rules = {rule["owner"]: rule["account"] for rule in owners if rule["host"] == host}
+    return rules.get(normalize_repo(target).split("/")[0], rules.get("*"))
+
+
+def resolve_owner(path, repo, host, target, owners):
+    """Select one login from the target, or from every remote when no target is given."""
+    if target:
+        # Use the host of a matching remote. Otherwise a bare OWNER/REPO means github.com, as it does for gh.
+        hosts = {host} if host else {r["host"] for r in (repo or {}).get("remotes", [])
+                                     if normalize_repo(r["repo"]) == target} or {"github.com"}
+        choices = {(hostname, target) for hostname in hosts}
+    else:
+        choices = {(r["host"], normalize_repo(r["repo"])) for r in (repo or {}).get("remotes", [])
+                   if host is None or r["host"] == host}
+    routes = {(hostname, owner_account(owners, hostname, name)) for hostname, name in choices}
+    if not routes or any(account is None for _, account in routes):
+        return None
+    if len(routes) != 1:
+        raise RouterError("This checkout's remotes use different accounts. Select one with --remote NAME or --repo OWNER/REPO.")
+    hostname, account = next(iter(routes))
+    mapping = {"path": str(path), "host": hostname, "account": account, "repository": repo,
+               "inherited": False, "source": "owner"}
+    if target:
+        mapping["repo"] = target
+    return mapping
+
+
 def resolve(path, host=None, use_pin=False, target=None):
     path = canonical(path)
     repo = repository(path)
@@ -222,7 +265,17 @@ def resolve(path, host=None, use_pin=False, target=None):
                     raise RouterError("No account mapping for this remote. Use ghr map --remote NAME --account USER, or an explicit --account for this operation.")
             return dict(pinned, repository=repo, inherited=False)
         raise RouterError("This process is scoped to another checkout. Run ghr exec --path TARGET -- COMMAND for that repository.")
-    mappings = read_config()["mappings"]
+    config = read_config()
+    mappings, owners = config["mappings"], config.get("owners", [])
+    host = host.lower() if host else None
+    if target and owners:
+        # A folder route describes the checkout's own remotes. It says nothing about another repository.
+        own = {normalize_repo(r["repo"]) for r in (repo or {}).get("remotes", [])
+               if host is None or r["host"] == host}
+        if target not in own:
+            mapping = resolve_owner(path, repo, host, target, owners)
+            if mapping:
+                return mapping
     candidates = [path]
     if repo and canonical(repo["primary"]) != path:
         candidates.append(canonical(repo["primary"]))
@@ -243,7 +296,8 @@ def resolve(path, host=None, use_pin=False, target=None):
                 raise RouterError("This folder has mappings for multiple hosts. Pass --host to select one.")
             scoped = [m for m in best if m.get("repo")]
             choices = [m for m in scoped if normalize_repo(m["repo"]) == target] if target and scoped else [m for m in best if not m.get("repo")]
-            if len(choices) != 1:
+            # A symlink and its target can both be mapped. That is only ambiguous if the accounts differ.
+            if len({m["account"] for m in choices}) != 1:
                 if target:
                     raise RouterError(f"No account mapping for remote {target}. Use ghr map --repo {target} --account USER.")
                 raise RouterError("Select a remote-specific route with --remote NAME or --repo OWNER/REPO, or set a default folder route.")
@@ -251,7 +305,28 @@ def resolve(path, host=None, use_pin=False, target=None):
             if repo and repo["remotes"] and not any(r["host"] == mapping["host"] for r in repo["remotes"]):
                 raise RouterError("The mapped hostname does not match any remote. SSH aliases need HTTPS remotes.")
             return dict(mapping, repository=repo, inherited=candidate != path)
+    mapping = resolve_owner(path, repo, host, target, owners)
+    if mapping:
+        return mapping
     raise RouterError(f"No account mapping for {path}. Run ghr map {shlex.quote(str(path))} --account USER.")
+
+
+def add_owner(owner, host, account):
+    owner, host = normalize_owner(owner), host.lower()
+    validate_identity(host, account)
+    if not any(a["host"] == host and a["account"] == account and a["state"] == "success" for a in accounts()):
+        raise RouterError(f"{account} is not signed in successfully on {host}. Run gh auth login --hostname {host}.")
+    rule = {"owner": owner, "host": host, "account": account}
+    with edit_config() as data:
+        rules = [r for r in data.get("owners", []) if (r["owner"], r["host"]) != (owner, host)]
+        data["owners"] = sorted([*rules, rule], key=lambda r: (r["host"], r["owner"]))
+    return rule
+
+
+def remove_owner(owner, host):
+    owner, host = normalize_owner(owner), host.lower()
+    with edit_config() as data:
+        data["owners"] = [r for r in data.get("owners", []) if (r["owner"], r["host"]) != (owner, host)]
 
 
 def add_mapping(path, host, account, target=None):
@@ -370,6 +445,14 @@ def process_env(mapping):
         selected = resolve(env["GHR_PINNED_PATH"], host, target=target)
         if selected.get("repo"):
             pinned_remotes.append({"repo": normalize_repo(target), "account": selected["account"]})
+    if mapping.get("source") == "owner" and mapping.get("repository"):
+        # Give each remote its own login, so a push to one owner never borrows another owner's token.
+        names = {normalize_repo(r["repo"]) for r in mapping["repository"]["remotes"] if r["host"] == host}
+        if mapping.get("repo"):
+            names.add(mapping["repo"])
+        for name in sorted(names - targets):
+            with contextlib.suppress(RouterError):
+                pinned_remotes.append({"repo": name, "account": resolve(env["GHR_PINNED_PATH"], host, target=name)["account"]})
     env["GHR_PINNED_REMOTES"] = json.dumps(pinned_remotes)
     env.pop("GH_REPO", None)
     api_repo = mapping.get("api_repo") or mapping.get("repo")
