@@ -25,7 +25,17 @@
     ['work/design-system', 'github.com', 'acme/design-system', 'https'],
     ['enterprise/internal-tools', 'github.acme.example', 'platform/internal-tools', 'https'],
   ];
+  const ownerSeeds = [
+    { owner: '*', host: 'github.com', account: 'alex-dev' },
+    { owner: 'acme', host: 'github.com', account: 'alex-work' },
+  ];
   let mappings = clone(seeds);
+  let owners = clone(ownerSeeds);
+  const normalizeOwner = value => {
+    const owner = String(value ?? '').trim().toLowerCase();
+    if (owner !== '*' && !/^[a-z0-9_][a-z0-9_-]*$/.test(owner)) throw new Error('Enter one owner name, or * for every other owner.');
+    return owner;
+  };
   const within = (path, parent) => path === parent || path.startsWith(parent === '/' ? '/' : parent + '/');
 
   function normalizePath(input) {
@@ -55,11 +65,15 @@
         && stored.mappings.length <= 200 && stored.mappings.every(validMapping)) {
       mappings = stored.mappings.map(m => ({ path: normalizePath(m.path), host: m.host, account: m.account,
                                           ...(m.repo ? { repo: normalizeRepo(m.repo) } : {}) }));
+      if (Array.isArray(stored.owners) && stored.owners.length <= 200) {
+        owners = stored.owners.filter(o => accounts.some(a => a.host === o?.host && a.account === o.account))
+          .map(o => ({ owner: normalizeOwner(o.owner), host: o.host, account: o.account }));
+      }
     }
   } catch { /* Missing, blocked, or invalid storage starts a fresh demo. */ }
 
   function persist() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, mappings })); }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, mappings, owners })); }
     catch { /* The demo still works in memory if browser storage is blocked. */ }
   }
 
@@ -74,7 +88,12 @@
     candidates.sort((a, b) => b.path.length - a.path.length);
     const best = candidates.filter(m => m.path.length === candidates[0]?.path.length);
     const scoped = best.some(m => m.repo);
-    return best.find(m => target && scoped ? m.repo === normalizeRepo(target) : !m.repo)?.account || null;
+    return best.find(m => target && scoped ? m.repo === normalizeRepo(target) : !m.repo)?.account || (candidates.length ? null : ownerAccount(host, target));
+  }
+
+  function ownerAccount(host, target) {
+    const find = owner => owners.find(o => o.host === host && o.owner === owner)?.account;
+    return target ? find(target.split('/')[0].toLowerCase()) || find('*') || null : null;
   }
 
   async function request(path, options = {}) {
@@ -83,14 +102,14 @@
     const url = new URL(path, 'https://demo.invalid');
     const method = options.method || 'GET';
     if (method === 'GET' && url.pathname === '/api/state') {
-      return clone({ accounts, mappings, config: `${HOME}/.config/ghr/config.json`, home: HOME, machine: { hostname } });
+      return clone({ accounts, mappings, owners, config: `${HOME}/.config/ghr/config.json`, home: HOME, machine: { hostname } });
     }
     if (method === 'GET' && url.pathname === '/api/scan') {
       const root = normalizePath(url.searchParams.get('path') || `${HOME}/GitHub`);
       const repositories = repositorySeeds.filter(([folder]) => within(`${HOME}/GitHub/${folder}`, root))
         .map(([folder, host, repo, protocol]) => {
           const path = `${HOME}/GitHub/${folder}`;
-          return { path, primary: path, account: resolve(path, host), remotes: [
+          return { path, primary: path, account: resolve(path, host) || resolve(path, host, repo), remotes: [
             { name: 'origin', direction: 'fetch', host, repo, protocol, account: resolve(path, host, repo) },
             { name: 'origin', direction: 'push', host, repo, protocol, account: resolve(path, host, repo) },
           ] };
@@ -121,10 +140,24 @@
       persist();
       return method === 'PUT' ? { path: folder, host, account: data.account, ...(target ? { repo: target } : {}) } : { removed: true };
     }
+    if (url.pathname === '/api/owners' && ['PUT', 'DELETE'].includes(method)) {
+      let data;
+      try { data = JSON.parse(options.body); } catch { throw new Error('Invalid rule data.'); }
+      const owner = normalizeOwner(data?.owner);
+      if (method === 'PUT' && !accounts.some(a => a.host === data.host && a.account === data.account && a.state === 'success')) {
+        throw new Error('Choose a connected demo account.');
+      }
+      const rest = owners.filter(o => o.owner !== owner || o.host !== data.host);
+      if (method === 'PUT' && rest.length >= 200) throw new Error('This demo supports up to 200 rules.');
+      const rule = { owner, host: data.host, account: data.account };
+      owners = method === 'PUT' ? [...rest, rule].sort((a, b) => a.host.localeCompare(b.host) || a.owner.localeCompare(b.owner)) : rest;
+      persist();
+      return method === 'PUT' ? rule : { removed: true };
+    }
     throw new Error('This action is not part of the interactive demo.');
   }
 
-  function reset() { mappings = clone(seeds); persist(); }
+  function reset() { mappings = clone(seeds); owners = clone(ownerSeeds); persist(); }
   return { request, reset };
   }
   const computers = {

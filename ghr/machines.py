@@ -102,6 +102,8 @@ def sanitize(path, data):
     if endpoint == "/api/state":
         return {"accounts": [_fields(a, ("host", "account", "state", "active", "source")) for a in data["accounts"]],
                 "mappings": [_fields(m, ("path", "host", "account", "repo")) for m in data["mappings"]],
+                # Older versions do not report owner rules. Leave the key out so the page can say so.
+                **({"owners": [_fields(o, ("owner", "host", "account")) for o in data["owners"]]} if "owners" in data else {}),
                 **_fields(data, ("home", "config", "version")),
                 "machine": _fields(data.get("machine", {}), ("hostname",))}
     if endpoint == "/api/scan":
@@ -110,16 +112,16 @@ def sanitize(path, data):
             rows.append({**_fields(repo, ("path", "primary", "account")),
                          "remotes": [_fields(r, ("host", "repo", "protocol", "name", "direction", "account")) for r in repo["remotes"]]})
         return {"repositories": rows}
-    return _fields(data, ("path", "host", "account", "repo", "removed"))
+    return _fields(data, ("path", "owner", "host", "account", "repo", "removed"))
 
 
 def request_machine(machine, path, method="GET", body=None):
     endpoint = urlsplit(path).path
-    allowed = (method == "GET" and endpoint in ("/api/state", "/api/scan")) or (method in ("PUT", "DELETE") and endpoint == "/api/mappings")
+    allowed = (method == "GET" and endpoint in ("/api/state", "/api/scan")) or (method in ("PUT", "DELETE") and endpoint in ("/api/mappings", "/api/owners"))
     if not allowed or not path.startswith("/api/"):
         raise RouterError("Only dashboard state, repository scans, and route management can be forwarded.")
     headers = {"Authorization": "Bearer " + machine["session"], "Content-Type": "application/json"}
-    payload = None if body is None else json.dumps(_fields(body, ("path", "host", "account", "repo"))).encode()
+    payload = None if body is None else json.dumps(_fields(body, ("path", "owner", "host", "account", "repo"))).encode()
     request = Request(machine["url"] + path, data=payload, headers=headers, method=method)
     try:
         with build_opener(NoRedirect()).open(request, timeout=30) as response:

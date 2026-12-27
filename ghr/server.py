@@ -14,8 +14,8 @@ import time
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .core import (RouterError, accounts, add_mapping, config_path, read_config,
-                   remove_mapping, scan, validate_identity)
+from .core import (RouterError, accounts, add_mapping, add_owner, config_path, read_config,
+                   remove_mapping, remove_owner, scan, validate_identity)
 from . import __version__
 from .machines import add_machine, list_machines, remote_request, remove_machine
 
@@ -161,6 +161,7 @@ def make_server(port=8765, public_url=None, persistent=False):
                 try:
                     if url.path == "/api/state":
                         self.respond(200, {"accounts": accounts(), "mappings": read_config()["mappings"],
+                                           "owners": read_config().get("owners", []),
                                            "config": str(config_path()), "home": str(Path.home()),
                                            "version": __version__, "machine": {"hostname": socket.gethostname()},
                                            "authentication": self.authentication})
@@ -199,8 +200,8 @@ def make_server(port=8765, public_url=None, persistent=False):
                 return
             endpoint = urlsplit(self.path).path
             parts = endpoint.split("/")
-            forwarded = len(parts) == 5 and parts[:3] == ["", "api", "machines"] and parts[4] == "mappings"
-            if endpoint not in ("/api/mappings", "/api/machines") and not forwarded:
+            forwarded = len(parts) == 5 and parts[:3] == ["", "api", "machines"] and parts[4] in ("mappings", "owners")
+            if endpoint not in ("/api/mappings", "/api/owners", "/api/machines") and not forwarded:
                 self.respond(404, {"error": "Unknown endpoint."})
                 return
             try:
@@ -220,11 +221,19 @@ def make_server(port=8765, public_url=None, persistent=False):
                             raise ValueError("Missing dashboard URL.")
                         self.respond(200, add_machine(data["name"], data["url"]))
                     return
-                fields = ("path", "host") if remove else ("path", "host", "account")
+                kind = parts[4] if forwarded else parts[2]
+                fields = ("owner" if kind == "owners" else "path", "host", *([] if remove else ["account"]))
                 if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in fields):
                     raise ValueError("Missing mapping fields.")
                 if forwarded:
-                    self.respond(200, remote_request(parts[3], "/api/mappings", "DELETE" if remove else "PUT", data))
+                    self.respond(200, remote_request(parts[3], "/api/" + kind, "DELETE" if remove else "PUT", data))
+                    return
+                if kind == "owners":
+                    if remove:
+                        remove_owner(data["owner"], data["host"])
+                        self.respond(200, {"removed": True})
+                    else:
+                        self.respond(200, add_owner(data["owner"], data["host"], data["account"]))
                     return
                 if remove:
                     remove_mapping(data["path"], data["host"], data.get("repo"))

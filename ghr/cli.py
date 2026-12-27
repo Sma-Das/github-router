@@ -78,7 +78,7 @@ def main(argv=None):
     setup.add_argument("--global", dest="global_scope", action="store_true", help="Apply to all checkouts for this host")
     setup.add_argument("--host", default="github.com")
     setup.add_argument("--path", default=".")
-    setup.add_argument("--repair", action="store_true", help="Replace helpers saved by older versions, everywhere ghr is mapped")
+    setup.add_argument("--repair", action="store_true", help="Replace helpers saved by older versions, in every mapped checkout and below --path")
     init = sub.add_parser("init", help="Set up rules, the gh shim, Git, and detected tools in one step")
     init.add_argument("--default", metavar="LOGIN", help="Login for every owner without its own rule")
     init.add_argument("--owner", action="append", default=[], metavar="OWNER=LOGIN", help="Login for one owner. Repeat for more")
@@ -199,7 +199,7 @@ def main(argv=None):
             print(json.dumps(rows, indent=2) if args.json else doctor.render(rows))
             sys.exit(1 if any(row["level"] == "fail" for row in rows) else 0)
         elif args.command == "setup" and args.repair:
-            result = {"repaired": repair_helpers()}
+            result = {"repaired": repair_helpers(None if args.path == "." else args.path)}
         elif args.command == "setup":
             setup_helper(args.host, args.global_scope, args.path)
             result = {"configured": args.host, "scope": "global" if args.global_scope else "repository"}

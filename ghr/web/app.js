@@ -280,6 +280,44 @@ function renderMappings() {
     $('mappings').append(row);
   });
 }
+function renderOwners() {
+  const supported = Array.isArray(state.owners);
+  const owners = supported ? state.owners : [];
+  $('owner-form').hidden = !supported;
+  $('owners-unavailable').hidden = supported;
+  $('owner-count').textContent = owners.length;
+  accountOptions($('owner-account'));
+  $('owners').replaceChildren();
+  $('owners').closest('.table-wrap').hidden = !owners.length;
+  for (const rule of owners) {
+    const name = rule.owner === '*' ? 'Every other owner' : rule.owner;
+    const row = el('tr');
+    const owner = el('td');
+    owner.append(el('strong', name));
+    const accountCell = el('td');
+    const info = el('div', undefined, 'route-account');
+    info.append(avatar(rule), el('span', `@${rule.account}`));
+    accountCell.append(info);
+    const actions = el('td');
+    const buttons = el('div', undefined, 'row-actions');
+    const remove = el('button', undefined, 'icon-button delete-button');
+    remove.append(icon('trash'));
+    remove.setAttribute('aria-label', `Remove rule for ${name}`);
+    remove.title = 'Remove rule';
+    remove.addEventListener('click', async () => {
+      remove.disabled = true;
+      try {
+        await api('/api/owners', { method: 'DELETE', body: JSON.stringify({ owner: rule.owner, host: rule.host }) });
+        await refresh();
+        notice(`Removed the rule for ${name}.`);
+      } catch (error) { notice(error.message, true); remove.disabled = false; }
+    });
+    buttons.append(remove);
+    actions.append(buttons);
+    row.append(owner, accountCell, el('td', rule.host, 'host-cell'), actions);
+    $('owners').append(row);
+  }
+}
 function renderAgentRoutes() {
   const selected = $('agent-route').value;
   const placeholder = el('option', 'Choose a route');
@@ -315,6 +353,7 @@ async function refresh() {
   renderAccounts();
   renderFilters();
   renderMappings();
+  renderOwners();
   renderAgentRoutes();
   const selectedOption = [...$('machine-select').options].find(o => o.value === currentMachine);
   if (currentMachine === 'local' && selectedOption && state.machine?.hostname) selectedOption.textContent = state.machine.hostname;
@@ -484,6 +523,18 @@ $('mapping-form').addEventListener('submit', async (event) => {
     $('dialog-error').textContent = error.message;
     $('dialog-error').hidden = false;
   } finally { $('save-route').disabled = false; }
+});
+$('owner-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  $('save-owner').disabled = true;
+  try {
+    const rule = await api('/api/owners', { method: 'PUT',
+      body: JSON.stringify({ owner: $('owner-name').value.trim(), ...JSON.parse($('owner-account').value) }) });
+    $('owner-name').value = '';
+    await refresh();
+    notice(`Repositories owned by ${rule.owner === '*' ? 'everyone else' : rule.owner} now use @${rule.account}.`);
+  } catch (error) { notice(error.message, true); }
+  finally { $('save-owner').disabled = false; }
 });
 $('refresh').addEventListener('click', async () => {
   $('refresh').disabled = true;

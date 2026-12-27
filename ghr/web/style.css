@@ -161,6 +161,10 @@ h2 { font-size: 14px; font-weight: 550; letter-spacing: -.15px; }
 .count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 17px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; font-weight: 400; margin-left: 8px; vertical-align: 1px; padding: 0 4px; }
 .routes-section { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
 .routes-section > .section-heading { padding: 18px 21px 0; margin-bottom: 14px; }
+.owner-section { margin-top: 22px; }
+.section-hint { padding: 0 21px 14px; margin: 0; color: var(--muted); font-size: 12px; }
+.owner-form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; padding: 0 20px 16px; border-bottom: 1px solid var(--border); }
+.owner-form input, .owner-form select { display: block; width: 100%; }
 .route-toolbar { padding: 0 20px 13px; display: flex; align-items: center; justify-content: space-between; gap: 15px; border-bottom: 1px solid var(--border); }
 .filter-tabs { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .filter-tab { display: flex; align-items: center; gap: 5px; background: transparent; border: 1px solid transparent; border-radius: 5px; color: var(--faint); padding: 5px 8px; font-size: 11px; }
@@ -313,6 +317,7 @@ dialog h2 { font-size: 18px; font-weight: 550; letter-spacing: -.5px; }
   .repo-controls { margin-left: 0; flex-wrap: wrap; width: 100%; }
   .repo-controls select { width: auto; flex: 1; min-width: 0; }
   .command-fields { grid-template-columns: 1fr; gap: 12px; }
+  .owner-form { grid-template-columns: 1fr; padding-left: 12px; padding-right: 12px; }
   .main-footer { gap: 10px; }
   table, tbody { display: block; width: 100%; }
   thead { display: none; }

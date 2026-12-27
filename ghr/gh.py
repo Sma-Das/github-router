@@ -68,12 +68,12 @@ def parse_slug(value):
     if any(c.isspace() for c in value):
         return None
     if "://" in value:
-        parsed = urlsplit(value)
-        parts = [unquote(p) for p in parsed.path.split("/") if p]
         try:
+            parsed = urlsplit(value)
             host = parsed.hostname
         except ValueError:
             return None
+        parts = [unquote(p) for p in parsed.path.split("/") if p]
         if parsed.scheme not in ("https", "http", "ssh", "git") or not host:
             return None
         if host.startswith("api.") or parts[:2] == ["api", "v3"]:

@@ -17,49 +17,10 @@ from urllib.request import Request, urlopen
 from ghr import core
 from ghr.server import make_server, trusted_origin
 
+from support import ROOT, Sandbox
 
-ROOT = Path(__file__).resolve().parents[1]
 
-
-class RouterTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="ghr-tests-")
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        fake = self.bin / "gh"
-        fake.write_bytes((ROOT / "tests" / "fixtures" / "gh").read_bytes())
-        fake.chmod(0o755)
-        env = {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
-               "GHR_CONFIG": str(self.root / "config.json"),
-               "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
-               "PYTHONPATH": str(ROOT)}
-        self.environ = patch.dict(os.environ, env)
-        self.environ.start()
-        self.addCleanup(self.environ.stop)
-        for key in (*core.TOKEN_VARS, "GHR_PINNED_PATH", "GHR_PINNED_HOST", "GHR_PINNED_ACCOUNT",
-                    "GHR_PINNED_REMOTES", "GHR_PINNED_OVERRIDE", "GIT_CONFIG_COUNT"):
-            os.environ.pop(key, None)
-
-    def run_cmd(self, *args, cwd=None, env=None, input=None, check=True):
-        return subprocess.run(args, cwd=cwd or self.root, env=env, input=input,
-                              capture_output=True, text=True, check=check)
-
-    def repo(self, name, owner="owner", host="github.com"):
-        path = self.root / name
-        path.mkdir()
-        self.run_cmd("git", "init", "-q", str(path))
-        self.run_cmd("git", "-C", str(path), "remote", "add", "origin", f"https://{host}/{owner}/{name}.git")
-        return path
-
-    def cli(self, *args, **kwargs):
-        return self.run_cmd(sys.executable, "-m", "ghr", *args, **kwargs)
-
-    def fill(self, path, env=None):
-        return self.run_cmd("git", "credential", "fill", cwd=path, env=env,
-                            input="protocol=https\nhost=github.com\npath=org/repo.git\n\n")
-
+class RouterTests(Sandbox):
     def test_parallel_git_credentials_and_api_calls_are_isolated(self):
         first, second = self.repo("repo-1"), self.repo("repo-2")
         core.add_mapping(first, "github.com", "user-1")
@@ -224,6 +185,32 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 400)
         json.load(urlopen(Request(base + "api/mappings", data=json.dumps(route).encode(), headers=headers, method="DELETE")))
         self.assertEqual(core.read_config()["mappings"], [])
+
+    def test_dashboard_owner_rules(self):
+        server, url = make_server(0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base, session = url.split("#")
+        headers = {"Authorization": "Bearer " + session, "Content-Type": "application/json"}
+
+        def send(method, **rule):
+            return json.load(urlopen(Request(base + "api/owners", data=json.dumps(rule).encode(), headers=headers, method=method)))
+
+        rule = {"owner": "acme", "host": "github.com", "account": "user-2"}
+        self.assertEqual(send("PUT", **dict(rule, owner="ACME")), rule)
+        self.assertEqual(json.load(urlopen(Request(base + "api/state", headers=headers)))["owners"], [rule])
+        for bad in (dict(rule, account="unknown"), dict(rule, owner="a/b"), {"path": "/x", "host": "github.com", "account": "user-2"}):
+            with self.assertRaises(HTTPError) as error:
+                send("PUT", **bad)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            urlopen(Request(base + "api/owners", data=b"{}", headers={"Content-Type": "application/json"}, method="PUT"))
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+        send("DELETE", owner="acme", host="github.com")
+        self.assertEqual(core.read_config()["owners"], [])
 
     def test_dashboard_trusted_proxy_origin_preserves_session_checks(self):
         path = self.repo("tailscale-repo")

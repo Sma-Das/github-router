@@ -422,15 +422,18 @@ def is_unsafe_helper(value):
         words[1:3] == ["-m", "ghr"] or (words[1:2] == ["-c"] and "from ghr.cli import main" in value))
 
 
-def repair_helpers():
-    """Rewrite helpers saved by older versions, globally and in every mapped checkout."""
+def repair_helpers(folder=None):
+    """Rewrite helpers saved by older versions: global, mapped, below mapped folders, and below `folder`."""
     scopes = [(["git", "config", "--global"], "global")]
     seen = set()
-    for mapping in read_config()["mappings"]:
-        repo = repository(mapping["path"]) if Path(mapping["path"]).is_dir() else None
-        if repo and repo["primary"] not in seen:
-            seen.add(repo["primary"])
-            scopes.append((["git", "-C", repo["primary"], "config", "--local"], repo["primary"]))
+    for path in [*(m["path"] for m in read_config()["mappings"]), *([folder] if folder else [])]:
+        if not Path(path).is_dir():
+            continue
+        repo = repository(path)
+        for primary in [repo["primary"]] if repo else [r["primary"] for r in scan(path)]:
+            if primary not in seen:
+                seen.add(primary)
+                scopes.append((["git", "-C", primary, "config", "--local"], primary))
     repaired = []
     for prefix, label in scopes:
         found = capture(prefix + ["--null", "--get-regexp", r"^credential\..*\.helper$"]).stdout
