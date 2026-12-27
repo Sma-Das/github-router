@@ -120,6 +120,16 @@ repo unarchive other.ghe.com/o/r --yes
 repo create other.ghe.com/o/r --private
 skill install other.ghe.com/o/r x
 skill preview other.ghe.com/o/r x
+skill install other.ghe.com/o/r@v1 x
+repo fork ghe/o/r
+repo fork other.corp:8443/o/r
+repo view other.corp:8443/o/r
+repo view other_x.corp/o/r
+repo sync other_x.corp/o/r
+repo create acme/new --private --template other.corp:8443/o/r
+extension install other.ghe.com/o/gh-r
+extension install other.corp/o/gh-r
+ext install tenant.ghe.com/o/gh-r
 skill preview https://other.ghe.com/o/r x
 nested
 label clone tenant.ghe.com/o/r
@@ -254,6 +264,7 @@ class WireTests(unittest.TestCase):
             (folder / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {folder}/s\naliases:\n'
                                                "    tme: api --hostname tenant.ghe.com user\n"
                                                "    tpr: pr list -R tenant.ghe.com/$1\n"
+                                               "    shellarg: '!gh api --hostname $1 user'\n"
                                                "    shellalias: '!gh api --hostname tenant.ghe.com user'\n"
                                                "    commented: pr list # -R acme/app\n"
                                                "    continued: api\n        --hostname tenant.ghe.com user\n"
@@ -323,7 +334,8 @@ class WireTests(unittest.TestCase):
 
     def test_pinned_logins_stay_on_their_host(self):
         ghr = [sys.executable, "-m", "ghr"]
-        self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in [*PINNED, "label clone tenant.ghe.com/o/r", "shellalias"]
+        self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in [*PINNED, "label clone tenant.ghe.com/o/r", "shellalias", "shellarg tenant.ghe.com",
+                                                                                         "extension install tenant.ghe.com/o/gh-r"]
                     for start in (["gh", "--"], ["exec", "--", "gh"])])
 
     def test_unlisted_github_login_and_mixed_remotes(self):
@@ -355,7 +367,7 @@ class WireTests(unittest.TestCase):
                     self.assertEqual({token for _, token in seen}, {"FAKE-gh-rule"}, place)
 
     def test_one_login_never_reaches_a_host_you_did_not_sign_in_to(self):
-        lines = [line for line in COMMANDS if "other." in line or "tenant." in line or line in ("pr list", "tme", "nested", "shellalias")]
+        lines = [line for line in COMMANDS if "other" in line or "ghe/" in line or "tenant." in line or line in ("pr list", "tme", "nested", "shellalias")]
         for host in ("github.com", "git.example.com"):
             rules = self.root / f"only-{host}.json"
             rules.write_text(json.dumps({"version": 1, "mappings": [], "owners": [
@@ -386,9 +398,52 @@ class WireTests(unittest.TestCase):
             subprocess.run([REAL, "alias", "set", "mine", "pr list -R tenant.ghe.com/o/r --search 'a, b: {c}'"], env=env, capture_output=True, check=True)
             result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", "mine"], cwd=self.root / "hub", env=env, capture_output=True, text=True)
             self.assertEqual(json.loads(result.stdout)["account"], "tn-rule", config.read_text())
+            self.check_written_aliases(folder, server, env, head)
         finally:
             config.write_text(original)
             self.workers.put((folder, server))
+
+    def check_written_aliases(self, folder, server, env, head):
+        """Let gh save awkward aliases in both of its formats, then compare the routing with what it contacts."""
+        tenant = "-R tenant.ghe.com/o/r"
+        aliases = {
+            "newline": f"pr list\n{tenant}", "tab": f"pr list\t{tenant}", "crlf": f"pr list\r\n{tenant}",
+            "host": "api user\n--hostname tenant.ghe.com", "comment": f"pr list # {tenant}", "hash": f"pr list {tenant} --base a#b",
+            "back": f"pr list {tenant} --base 'a\\\\b \\d'", "quote": f"pr list {tenant} --base \"it's, {{x}}: 'y'\"",
+            "a:b": f"pr list {tenant}", "two words": f"pr list {tenant}", "\U0001f600": f"pr list {tenant}", "caf\u00e9": f"pr list {tenant}",
+            "emoji": f"pr list {tenant} --base \U0001f600", "nbsp": f"pr list {tenant} --base a\u00a0b", "dollar": "pr list -R $1/o/r",
+            "long": f"pr list --base '{'word ' * 60}' {tenant}", "pr mine": f"pr list {tenant}", "sh": f"!gh pr list {tenant}",
+            "multi": f"!gh pr list {tenant}\necho done\n", "plain": "pr list"}
+        for start in ("aliases: {}\n", "aliases:\n    keep: pr status\n"):
+            for name, text in aliases.items():
+                (folder / "config.yml").write_text(head + start)
+                saved = subprocess.run([REAL, "alias", "set", name, "-"], env=env, input=text, capture_output=True, text=True)
+                if saved.returncode:
+                    continue
+                server.seen.clear()
+                command = ["gh", *name.split(" "), *(["tenant.ghe.com"] if name == "dollar" else [])]
+                subprocess.run(command, cwd=self.root / "hub", env=env, capture_output=True, timeout=60)
+                seen = [(normalize_host(host.split(":")[0]), auth.split()[-1] if auth else None) for host, auth in server.seen]
+                with self.subTest(start=start, name=name, saved=(folder / "config.yml").read_text().split("aliases:")[1][:300]):
+                    self.assertTrue(seen)
+                    for host, token in seen:
+                        self.assertIn(OWNER_OF.get(token, host), (host,))
+                    if "|" in (folder / "config.yml").read_text().split("aliases:")[1] and name in ("newline", "host"):
+                        # ghr does not read values that span lines. It warns and sets no login.
+                        self.assertEqual({token for _, token in seen}, {"FAKE-tn-active"})
+                    elif name in ("newline", "tab", "crlf", "host", "back", "quote", "a:b", "caf\u00e9", "dollar", "long", "sh", "multi"):
+                        self.assertEqual({token for _, token in seen}, {"FAKE-tn-rule"})
+                    if name == "plain":
+                        self.assertEqual({token for _, token in seen}, {"FAKE-gh-rule"})
+
+    def test_paths_and_other_sites_are_not_hosts(self):
+        for line in ("gist create a.b/c/d", "skill install acme/app docs.v1/a/b", "repo autolink create A- https://jira.example.com/browse/x",
+                     "repo create acme/new --private --source a.b/c/d"):
+            with self.subTest(line):
+                env = {**self.env, "GH_CONFIG_DIR": str(self.root / "c0")}
+                result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", *line.split()], cwd=self.root / "hub", env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(json.loads(result.stdout)["account"], "gh-rule")
 
     def test_piped_query_reaches_gh(self):
         folder, server = self.workers.get()

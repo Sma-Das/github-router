@@ -255,9 +255,13 @@ class Command:
             for text in re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*", value):
                 if "." in text and normalize_host(text) in known:
                     found.add(normalize_host(text))
-        for value in (value for name, value in self.flags if name in REPOSITORY_FLAGS):
-            target = parse_slug(value) if value else None
-            if target and target.host:
+        for value in (value for name, value in self.flags if name in REPOSITORY_FLAGS and "/" in value):
+            if (self.group, self.sub) == ("repo", "create") and ("source", value) in self.flags:
+                continue  # A folder on this machine.
+            target = parse_slug(value)
+            if not target:
+                raise UnsureError("the repository in this command")
+            if target.host:
                 found.add(target.host)
         return found
 
@@ -292,87 +296,101 @@ class Command:
         return parse_slug(self.urls()[0]) if self.urls() and self.group not in ("pr", "issue") else None
 
 
+def yaml_string(text):
+    """Decode one YAML string exactly as gh does, or return None."""
+    if text[:1] == "'":
+        return text[1:-1].replace("''", "'") if re.fullmatch(r"'(?:[^']|'')*'", text) else None
+    if text[:1] == '"':
+        try:
+            value = json.loads(text, strict=False)  # Fails on the escapes that only YAML has.
+        except ValueError:
+            return None
+        return value if isinstance(value, str) else None
+    return None if text[:1] in tuple("|>&*!%@`[]{}") else text
+
+
 def flow_mapping(text):
-    """Read a one-line YAML mapping of plain or quoted strings, keeping the quotes on values."""
+    """Split a one-line YAML mapping such as {a: b, c: 'd'} into its raw keys and values, or return None."""
     if text[:1] != "{" or text[-1:] != "}":
         return None
-    pairs, key, token, quote = {}, None, "", None
-    for index, char in enumerate(text[1:-1] + ","):
-        if quote:
-            token += char
-            escaped = quote == '"' and len(token) - len(token[:-1].rstrip("\\")) - 1 & 1
-            if char == quote and not escaped:
-                quote = None
-        elif char in "'\"" and (not token.strip() or token.rstrip()[-1:] == char == "'"):
-            token, quote = token.strip() + char, char
-        elif char in "{}[]":
+    pairs, rest = [], text[1:-1].strip()
+    quoted = r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*\""""
+    item = re.compile(rf"({quoted}|[^\s'\",{{}}\[\]][^,{{}}\[\]]*?)\s*:\s+({quoted}|[^\s'\",{{}}\[\]][^,{{}}\[\]]*?)\s*(?:,\s*|$)")
+    while rest:
+        match = item.match(rest)
+        if not match:
             return None
-        elif char == ":" and key is None and text[index + 2:index + 3] in (" ", ""):
-            key, token = token.strip().strip("'\""), ""
-        elif char == ",":
-            if key is not None:
-                pairs[key] = token.strip()
-            elif token.strip():
-                return None
-            key, token = None, ""
-        else:
-            token += char
-    return None if quote else pairs
+        pairs.append(match.groups())
+        rest = rest[match.end():]
+    return pairs
 
 
 def read_aliases():
-    """Read the user's aliases from gh's config. Return None if the format is not one gh writes."""
+    """Read the user's aliases from gh's config. An alias that ghr cannot read is None.
+
+    Return None if ghr cannot tell which aliases exist.
+    """
     folder = os.environ.get("GH_CONFIG_DIR") or os.path.join(
         os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "gh")
     try:
-        lines = Path(folder, "config.yml").read_text(encoding="utf-8").splitlines()
+        lines = Path(folder, "config.yml").read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError):
         return None
-    inside, known, name, depth = False, {}, None, None
+    inside, pairs, depth = False, [], None
     for line in lines:
         if re.match(r"[^\s#]", line):
-            inside, name = line.startswith("aliases:"), None
-            rest = re.sub(r"(^|\s+)#.*", "", line[len("aliases:"):]).strip() if inside else ""
-            if rest and rest != "null":
+            inside = line.startswith("aliases:")
+            rest = line[len("aliases:"):].strip() if inside else ""
+            if rest and rest != "null" and not rest.startswith("#"):
                 # gh writes {a: b} on one line after the last alias was deleted.
-                known = flow_mapping(rest)
-                if known is None:
+                pairs = flow_mapping(rest)
+                if pairs is None:
+                    pairs = flow_mapping(re.sub(r"\s+#[^{}'\"]*$", "", rest))
+                if pairs is None:
                     return None
             continue
         indent = len(line) - len(line.lstrip())
         if not inside or not line.strip() or line.lstrip().startswith("#"):
             continue
         if depth is not None and indent > depth:
-            if name:
-                known[name] = "|"  # A value on several lines.
+            if not pairs:
+                return None
+            pairs[-1] = (pairs[-1][0], "|")  # A value on several lines.
             continue
-        match = re.match(r"\s+[\"']?([^:\"']+)[\"']?:\s*(.*)", line)
-        name, depth = (match[1], indent) if match else (None, indent)
-        if match:
-            value = match[2].strip()
-            known[name] = value if value[:1] in ("'", '"') else re.sub(r"\s+#.*", "", value)
-    return known
+        match = re.fullmatch(r"""('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[^'"].*?)\s*:(?:\s+(.*))?""", line.strip())
+        if not match:
+            return None
+        depth, value = indent, match[2] or ""
+        pairs.append((match[1], value if value[:1] in ("'", '"') else re.sub(r"(^|\s+)#.*", "", value)))
+    known = {yaml_string(name): yaml_string(value) for name, value in pairs}
+    return None if None in known else known
+
+
+def is_builtin(words):
+    """Return True if the words start with one of gh's own commands, which an alias cannot replace."""
+    name = known_command(words)
+    commands = flag_table()["commands"]
+    return bool(name) and (" " in name or not any(key.startswith(name + " ") for key in commands))
 
 
 def alias_expansion(args):
     """Expand a user's gh aliases as gh does. Return the text of a shell alias, whose gh commands reach the shim again."""
     known = read_aliases()
     if known is None:
-        # gh does not let an alias replace its own commands.
-        if Command(args).known:
+        if is_builtin(Command(args).words):
             return args
         raise UnsureError("this gh alias")
     for _ in range(10):
+        if is_builtin(args):
+            return args
         size = next((size for size in range(len(args), 0, -1) if " ".join(args[:size]) in known), 0)
         if not size:
             return args
         text = known[" ".join(args[:size])]
-        if text[:1] in ("|", ">", "&", "*"):
+        if text is None:
             raise UnsureError("this gh alias")
-        if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
-            text = text[1:-1].replace("''", "'") if text[0] == "'" else text[1:-1].replace('\\"', '"')
         if text.startswith("!"):
             return text
         extra = []
@@ -383,9 +401,12 @@ def alias_expansion(args):
             else:
                 extra.append(value)
         try:
-            args = [*shlex.split(text), *extra]
+            args = shlex.split(text)
+            if args != shlex.split(text, comments=True):
+                raise UnsureError("this gh alias")  # gh and Python disagree about where a comment starts.
         except ValueError as error:
             raise UnsureError("this gh alias") from error
+        args += extra
     raise UnsureError("this gh alias")
 
 
@@ -501,7 +522,9 @@ def destination(command, repo):
     # Every place that can name a repository. One that ghr cannot read could be on any host.
     named = [command.item_url() or command.repo_flag()]
     if command.group == "repo" and command.sub in REPO_POSITIONAL:
-        named += command.urls()
+        named += [word for word in command.words[2:3] if "/" in word]
+    if command.group == "skill" and command.sub in ("install", "preview") and not any(name == "from-local" for name, _ in command.flags):
+        named += [re.sub(r"@[^/@:]+$", "", word) for word in command.words[2:3] if "/" in word]  # Without @VERSION.
     if not any(named) and not (command.group == "repo" and command.sub in REPO_POSITIONAL | {"list"}):
         named.append(os.environ.get("GH_REPO"))
         target = target or (parse_slug(named[-1]) if named[-1] else None)
@@ -531,11 +554,11 @@ def destination(command, repo):
     else:
         # Anything else might use gh's default host, the checkout's host, or both.
         hosts |= {default, *command.mentioned_hosts(known)}
-        for word in command.words[2:]:
-            slug = parse_slug(word) if "/" in word else None
-            # Without a dot, a/b/c is more likely a file path than a host.
-            if slug and slug.host and "." in slug.host:
-                hosts.add(slug.host)
+        if (command.group, command.sub) != ("repo", "autolink"):  # Its URLs belong to other sites.
+            for url in command.urls():
+                if re.match(r"(?:git\+)?(?:https?|ssh|git)://", url, re.IGNORECASE):
+                    host = host_of(url)
+                    hosts.add(host[len("gist."):] if command.group == "gist" and host.startswith("gist.") else host)
         if command.group == "codespace" and os.environ.get("GITHUB_API_URL"):
             hosts.add(host_of(os.environ["GITHUB_API_URL"]))
         hosts |= {r["host"] for r in (repo or {}).get("remotes", []) if r["host"] in known and pinned in (None, r["host"])}
@@ -565,6 +588,22 @@ def unrouted(command):
     if command.group == "auth":
         return command.words[:2] != ["auth", "token"] or bool(command.flag("user", "u"))
     return command.group in UNROUTED
+
+
+def check_extension(args, host):
+    """Raise UnsureError if a gh extension command could take a login for one host to another."""
+    args = alias_expansion(list(args))
+    command = Command(args) if isinstance(args, list) else None
+    if command is None or command.group not in ("extension", "extensions", "ext"):
+        return
+    source = next(iter(command.words[2:]), "")
+    if command.sub == "install" and "/" in source:
+        target = parse_slug(source)
+        if target and (target.host or default_host()) == host:
+            return
+    elif command.sub == "install" or len(known_hosts()) < 2:
+        return
+    raise UnsureError("this extension command")
 
 
 def contact(args, cwd="."):
@@ -660,9 +699,11 @@ def decide(args, cwd="."):
     try:
         contacted = contact(args, cwd)
         shell = alias_expansion(list(args)) if pinned else None
-        if isinstance(shell, str) and (len(known_hosts()) > 1 or "ghe.com" in shell.lower()) and not shim_status()["active"]:
+        if isinstance(shell, str) and (len(known_hosts()) > 1 or "ghe.com" in " ".join([shell, *args]).lower()) and not shim_status()["active"]:
             raise UnsureError("this shell alias")  # Without the shim, nothing checks the commands inside it.
         if not contacted:
+            if pinned:
+                check_extension(args, env.get("GHR_PINNED_HOST", "github.com"))
             return env, None, {"source": "none", "detail": "ghr does not route this command. gh uses its own state."}
         host = contacted[1]
     except UnsureError as error:

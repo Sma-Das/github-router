@@ -132,6 +132,7 @@ The router does not change commit authorship. Use repository-local `user.name` a
 ## Limits
 
 - `ghr` reads the command line. It cannot see a repository or host named only in standard input, or in an `--input` file. Those use the current checkout's login.
+- `ghr` cannot read a `gh` alias that spans several lines. It prints a warning, sets no login, and `gh` uses its active one.
 - An extension gets a login only if you use a single GitHub host, because `ghr` cannot tell which host it contacts.
 - A tool that calls the real `gh` by its full path skips the shim.
 - `ghr` keeps logins from being mixed up. It does not stop an agent that wants another login, because every process you run can read `gh`'s stored logins. See [SECURITY.md](SECURITY.md).
