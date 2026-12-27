@@ -110,6 +110,18 @@ attestation verify README --owner acme --hostname tenant.ghe.com
 browse -n -R tenant.ghe.com/corp/app
 project link 1 --owner acme --repo tenant.ghe.com/corp/app
 project link 1 --owner acme
+repo fork other.ghe.com/o/r
+repo fork other.corp/o/r
+repo sync other.ghe.com/o/r
+repo edit other.ghe.com/o/r --description x
+repo delete other.corp/o/r --yes
+repo archive other.ghe.com/o/r --yes
+repo unarchive other.ghe.com/o/r --yes
+repo create other.ghe.com/o/r --private
+skill install other.ghe.com/o/r x
+skill preview other.ghe.com/o/r x
+skill preview https://other.ghe.com/o/r x
+nested
 label clone tenant.ghe.com/o/r
 label clone acme/app
 issue transfer 1 tenant.ghe.com/o/r
@@ -245,6 +257,7 @@ class WireTests(unittest.TestCase):
                                                "    shellalias: '!gh api --hostname tenant.ghe.com user'\n"
                                                "    commented: pr list # -R acme/app\n"
                                                "    continued: api\n        --hostname tenant.ghe.com user\n"
+                                               "    nested: tme --verbose\n"
                                                "    dollar: pr list --search $x\n")
             server = Server(str(folder / "s"), Recorder)
             server.seen = []
@@ -340,6 +353,42 @@ class WireTests(unittest.TestCase):
                 for place in ("hub", "gitlab"):
                     seen = self.send(place, {"GHR_CONFIG": str(rules)}, ["gh", *line.split()], only)
                     self.assertEqual({token for _, token in seen}, {"FAKE-gh-rule"}, place)
+
+    def test_one_login_never_reaches_a_host_you_did_not_sign_in_to(self):
+        lines = [line for line in COMMANDS if "other." in line or "tenant." in line or line in ("pr list", "tme", "nested", "shellalias")]
+        for host in ("github.com", "git.example.com"):
+            rules = self.root / f"only-{host}.json"
+            rules.write_text(json.dumps({"version": 1, "mappings": [], "owners": [
+                {"owner": "*", "host": host, "account": LOGINS[host][1]}]}))
+            start = [["gh"], [sys.executable, "-m", "ghr", "gh", "--"]]
+            self.check([(place, {"GHR_CONFIG": str(rules)}, [*command, *line.split()], {host: LOGINS[host]})
+                        for place in (("hub",) if host == "github.com" else ("ghes",)) for line in lines for command in start])
+
+    def test_alias_formats_that_gh_writes(self):
+        folder, server = self.workers.get()
+        config = folder / "config.yml"
+        original = config.read_text()
+        head = original.split("aliases:")[0]
+        try:
+            for aliases, line, expected in (
+                    ("{}", "pr list", "gh-rule"), ("{} # none", "pr list", "gh-rule"), ("# none", "pr list", "gh-rule"),
+                    ("{b: pr list -R tenant.ghe.com/o/r}", "b", "tn-rule"), ("{a: pr list, b: 'api --hostname tenant.ghe.com user'}", "b", "tn-rule"),
+                    ("{a: b --limit 3, b: pr list -R tenant.ghe.com/o/r}", "a", "tn-rule"), ("[odd]", "pr list", "gh-rule")):
+                with self.subTest(aliases):
+                    config.write_text(head + "aliases: " + aliases + "\n")
+                    env = {**self.env, "GH_CONFIG_DIR": str(folder)}
+                    result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", *line.split()], cwd=self.root / "hub", env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(json.loads(result.stdout)["account"], expected)
+            # Check the format against gh itself.
+            config.write_text(head + "aliases:\n    co: pr checkout\n")
+            subprocess.run([REAL, "alias", "delete", "co"], env=env, capture_output=True, check=True)
+            subprocess.run([REAL, "alias", "set", "mine", "pr list -R tenant.ghe.com/o/r --search 'a, b: {c}'"], env=env, capture_output=True, check=True)
+            result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", "mine"], cwd=self.root / "hub", env=env, capture_output=True, text=True)
+            self.assertEqual(json.loads(result.stdout)["account"], "tn-rule", config.read_text())
+        finally:
+            config.write_text(original)
+            self.workers.put((folder, server))
 
     def test_piped_query_reaches_gh(self):
         folder, server = self.workers.get()

@@ -292,20 +292,54 @@ class Command:
         return parse_slug(self.urls()[0]) if self.urls() and self.group not in ("pr", "issue") else None
 
 
-def alias_expansion(args):
-    """Expand a user's gh alias as gh does. Return None if gh runs it in a shell, where gh is the shim again."""
+def flow_mapping(text):
+    """Read a one-line YAML mapping of plain or quoted strings, keeping the quotes on values."""
+    if text[:1] != "{" or text[-1:] != "}":
+        return None
+    pairs, key, token, quote = {}, None, "", None
+    for index, char in enumerate(text[1:-1] + ","):
+        if quote:
+            token += char
+            escaped = quote == '"' and len(token) - len(token[:-1].rstrip("\\")) - 1 & 1
+            if char == quote and not escaped:
+                quote = None
+        elif char in "'\"" and (not token.strip() or token.rstrip()[-1:] == char == "'"):
+            token, quote = token.strip() + char, char
+        elif char in "{}[]":
+            return None
+        elif char == ":" and key is None and text[index + 2:index + 3] in (" ", ""):
+            key, token = token.strip().strip("'\""), ""
+        elif char == ",":
+            if key is not None:
+                pairs[key] = token.strip()
+            elif token.strip():
+                return None
+            key, token = None, ""
+        else:
+            token += char
+    return None if quote else pairs
+
+
+def read_aliases():
+    """Read the user's aliases from gh's config. Return None if the format is not one gh writes."""
     folder = os.environ.get("GH_CONFIG_DIR") or os.path.join(
         os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "gh")
     try:
         lines = Path(folder, "config.yml").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
     except (OSError, UnicodeDecodeError):
-        return args
+        return None
     inside, known, name, depth = False, {}, None, None
     for line in lines:
         if re.match(r"[^\s#]", line):
             inside, name = line.startswith("aliases:"), None
-            if inside and line[len("aliases:"):].strip():
-                raise UnsureError("gh aliases")
+            rest = re.sub(r"(^|\s+)#.*", "", line[len("aliases:"):]).strip() if inside else ""
+            if rest and rest != "null":
+                # gh writes {a: b} on one line after the last alias was deleted.
+                known = flow_mapping(rest)
+                if known is None:
+                    return None
             continue
         indent = len(line) - len(line.lstrip())
         if not inside or not line.strip() or line.lstrip().startswith("#"):
@@ -319,28 +353,40 @@ def alias_expansion(args):
         if match:
             value = match[2].strip()
             known[name] = value if value[:1] in ("'", '"') else re.sub(r"\s+#.*", "", value)
-    for size in range(len(args), 0, -1):
-        text = known.get(" ".join(args[:size]))
-        if text is None:
-            continue
+    return known
+
+
+def alias_expansion(args):
+    """Expand a user's gh aliases as gh does. Return the text of a shell alias, whose gh commands reach the shim again."""
+    known = read_aliases()
+    if known is None:
+        # gh does not let an alias replace its own commands.
+        if Command(args).known:
+            return args
+        raise UnsureError("this gh alias")
+    for _ in range(10):
+        size = next((size for size in range(len(args), 0, -1) if " ".join(args[:size]) in known), 0)
+        if not size:
+            return args
+        text = known[" ".join(args[:size])]
         if text[:1] in ("|", ">", "&", "*"):
             raise UnsureError("this gh alias")
         if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
             text = text[1:-1].replace("''", "'") if text[0] == "'" else text[1:-1].replace('\\"', '"')
         if text.startswith("!"):
-            return None
-        rest, extra = args[size:], []
-        for number, value in enumerate(rest, 1):
+            return text
+        extra = []
+        for number, value in enumerate(args[size:], 1):
             # gh appends arguments only if the alias has no placeholder left.
             if "$" in text:
                 text = text.replace(f"${number}", value)
             else:
                 extra.append(value)
         try:
-            return [*shlex.split(text), *extra]
+            args = [*shlex.split(text), *extra]
         except ValueError as error:
             raise UnsureError("this gh alias") from error
-    return args
+    raise UnsureError("this gh alias")
 
 
 def login_file():
@@ -485,6 +531,13 @@ def destination(command, repo):
     else:
         # Anything else might use gh's default host, the checkout's host, or both.
         hosts |= {default, *command.mentioned_hosts(known)}
+        for word in command.words[2:]:
+            slug = parse_slug(word) if "/" in word else None
+            # Without a dot, a/b/c is more likely a file path than a host.
+            if slug and slug.host and "." in slug.host:
+                hosts.add(slug.host)
+        if command.group == "codespace" and os.environ.get("GITHUB_API_URL"):
+            hosts.add(host_of(os.environ["GITHUB_API_URL"]))
         hosts |= {r["host"] for r in (repo or {}).get("remotes", []) if r["host"] in known and pinned in (None, r["host"])}
         if not command.known:
             hosts |= known_hosts()
@@ -501,7 +554,7 @@ def only_github(args, repo):
     """
     if known_hosts() | {default_host()} != {"github.com"}:
         return False
-    text = " ".join([*args, os.environ.get("GH_REPO", "")]).lower()
+    text = " ".join([*args, os.environ.get("GH_REPO", ""), os.environ.get("GITHUB_API_URL", "")]).lower()
     return "ghe.com" not in text and not any(r["host"].endswith(".ghe.com") for r in (repo or {}).get("remotes", []))
 
 
@@ -517,7 +570,7 @@ def unrouted(command):
 def contact(args, cwd="."):
     """Return (command, host, target, repo) for a gh command line, or None if it needs no login from ghr."""
     args = alias_expansion(list(args))
-    command = Command(args) if args is not None else None
+    command = Command(args) if isinstance(args, list) else None
     if command is None or unrouted(command):
         return None
     # gh follows GIT_DIR.
@@ -606,7 +659,8 @@ def decide(args, cwd="."):
     unsure = None
     try:
         contacted = contact(args, cwd)
-        if pinned and alias_expansion(list(args)) is None and len(known_hosts()) > 1 and not shim_status()["active"]:
+        shell = alias_expansion(list(args)) if pinned else None
+        if isinstance(shell, str) and (len(known_hosts()) > 1 or "ghe.com" in shell.lower()) and not shim_status()["active"]:
             raise UnsureError("this shell alias")  # Without the shim, nothing checks the commands inside it.
         if not contacted:
             return env, None, {"source": "none", "detail": "ghr does not route this command. gh uses its own state."}
@@ -659,7 +713,8 @@ def environment(args, cwd="."):
 def refuse_switch(args):
     """Stop agents from changing the login that every other process shares."""
     try:
-        args = alias_expansion(list(args)) or []
+        expanded = alias_expansion(list(args))
+        args = expanded if isinstance(expanded, list) else []
     except UnsureError:
         pass
     if args[:1] == ["auth"] and "switch" in args and os.environ.get("GHR_BYPASS") != "1" and not sys.stdin.isatty():

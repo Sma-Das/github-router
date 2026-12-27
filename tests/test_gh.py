@@ -344,6 +344,8 @@ class ShimTests(Sandbox):
         self.assertEqual(self.token("pr", "list", GIT_DIR=private), "fixture-token-user-1")
         self.assertEqual(self.token("pr", "list", GIT_DIR=str(main / ".git")), "fixture-token-user-2")
         self.assertEqual(self.token("pr", "list", cwd=main / ".git"), "fixture-token-user-2")
+        self.assertEqual(self.token("pr", "list", GIT_DIR=str(self.root / "linked" / ".git")), "fixture-token-user-1")
+        self.assertIn("username=user-1", self.credential(self.root, "acme/main.git", GIT_DIR=str(self.root / "linked" / ".git")))
         separate = self.root / "sep"
         self.run_cmd("git", "init", "-q", f"--separate-git-dir={self.root}/elsewhere", str(separate))
         self.run_cmd("git", "-C", str(separate), "remote", "add", "origin", "https://github.com/acme/s.git")
@@ -352,7 +354,7 @@ class ShimTests(Sandbox):
     def test_alias_cannot_switch_the_shared_login(self):
         config = self.root / "gh-config"
         config.mkdir()
-        (config / "config.yml").write_text("aliases:\n    sw: auth switch\n")
+        (config / "config.yml").write_text("aliases:\n    sw: again\n    again: auth switch\n")
         self.assertEqual(self.run_cmd("gh", "sw", check=False, input="", env={**os.environ, "GH_CONFIG_DIR": str(config)}).returncode, 4)
 
     def test_ssh_alias_case_is_kept(self):

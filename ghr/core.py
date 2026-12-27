@@ -285,7 +285,7 @@ def repository(path):
         if root.name == ".git":
             root = root.parent
         elif (root / "gitdir").is_file():  # The private folder of a linked worktree.
-            linked = Path((root / "gitdir").read_text().strip()).parent
+            linked = (root / (root / "gitdir").read_text().strip()).parent
             root = canonical(linked) if linked.is_dir() else root
     common = run(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common_dir = canonical(common.stdout.strip()) if not common.returncode else root / ".git"
@@ -313,6 +313,8 @@ def git_dir_repository():
     if not value:
         return None
     folder = canonical(value)
+    if folder.is_file() and folder.name == ".git":
+        folder = folder.parent  # Worktrees and submodules have a .git file in the checkout.
     return repository(folder) if folder.is_dir() else None
 
 
