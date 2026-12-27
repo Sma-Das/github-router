@@ -50,11 +50,11 @@ def parse(text):
 if __name__ == "__main__":
     gh = real_gh()
     version = subprocess.run([gh, "--version"], capture_output=True, text=True, check=True).stdout.split()[2]
-    # gh reference also lists your aliases, and co is a default one. A config without aliases leaves them out.
+    # gh reference also lists your extensions and aliases, and co is a default one. Empty folders leave them out.
     with tempfile.TemporaryDirectory() as folder:
         Path(folder, "config.yml").write_text('version: "1"\naliases: {}\n')
         text = subprocess.run([gh, "reference"], capture_output=True, text=True, check=True,
-                              env={**os.environ, "GH_CONFIG_DIR": folder}).stdout
+                              env={**os.environ, "GH_CONFIG_DIR": folder, "XDG_DATA_HOME": folder}).stdout
     commands, aliases = parse(text)
     if len(commands) < 100:
         sys.exit(f"Read only {len(commands)} commands. The format of gh reference may have changed.")

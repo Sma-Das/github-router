@@ -202,7 +202,8 @@ EXTRA = [
       ("pr list -R tenant.ghe.com/corp/app", "api --hostname tenant.ghe.com user", "pr list", "repo fork tenant.ghe.com/corp/app --org acme")],
     *[("hub", {"GH_TOKEN": "FAKE-gh-active"}, line) for line in
       ("extension install tenant.ghe.com/o/gh-r", "extension exec myext tenant.ghe.com/o/r", "myext tenant.ghe.com/o/r", "own 1")],
-    ("tenant", {"GH_TOKEN": "FAKE-tn-active"}, "extension search x"),
+    *[("tenant", {"GH_TOKEN": "FAKE-tn-active"}, line) for line in
+      ("extension search x", "extension create --precompiled=go foo", "einst acme/gh-r", "eup")],
     ("ghes", {"GH_ENTERPRISE_TOKEN": "FAKE-ge-active"}, "api --hostname other.corp user"),
 ]
 PINNED = ["pr list", "api user", "api --hostname tenant.ghe.com user", "api --hostname other.corp user", "api http://other.corp/x",
@@ -289,7 +290,7 @@ class WireTests(unittest.TestCase):
             (folder / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {folder}/s\naliases:\n'
                                                "    tme: api --hostname tenant.ghe.com user\n"
                                                "    tpr: pr list -R tenant.ghe.com/$1\n"
-                                               "    co: pr checkout\n    own: pr checkout $1 -R tenant.ghe.com/corp/app\n"
+                                               "    co: pr checkout\n    einst: extension install\n    eup: extension upgrade --all\n    own: pr checkout $1 -R tenant.ghe.com/corp/app\n"
                                                "    shellarg: '!gh api --hostname $1 user'\n"
                                                "    shellalias: '!gh api --hostname tenant.ghe.com user'\n"
                                                "    commented: pr list # -R acme/app\n"
@@ -419,6 +420,12 @@ class WireTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", *line.split()], cwd=self.root / "hub", env=env,
                                             capture_output=True, text=True)
                     self.assertEqual(json.loads(result.stdout)["account"], expected)
+            for text in ("", "\n# only a comment\n"):
+                with self.subTest(config=text):
+                    config.write_text(text)
+                    result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", "co", "1"], cwd=self.root / "tenant", env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(json.loads(result.stdout)["account"], "tn-rule")
             # Check the format against gh itself.
             config.write_text(head + "aliases:\n    co: pr checkout\n")
             subprocess.run([REAL, "alias", "delete", "co"], env=env, capture_output=True, check=True)

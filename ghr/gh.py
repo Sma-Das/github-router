@@ -352,6 +352,8 @@ def read_aliases():
         return {"co": "pr checkout"}  # The default alias of gh.
     except (OSError, UnicodeDecodeError):
         return None
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in lines):
+        return {"co": "pr checkout"}
     inside, pairs, depth = False, [], None
     for line in lines:
         if re.match(r"[^\s#]", line):
@@ -618,7 +620,7 @@ def check_extension(args, hosts):
             if not target:
                 raise UnsureError("the repository in this command")
             used = {target.host or default}
-    elif command.sub == "search":
+    elif command.sub in ("search", "browse", "create"):
         used = {default}
     elif command.sub in ("exec", "upgrade"):
         extension = Command(args[args.index("exec") + 1:]) if "exec" in args else command
@@ -736,7 +738,8 @@ def decide(args, cwd="."):
             raise UnsureError("this shell alias")  # Without the shim, nothing checks the commands inside it.
         if not contacted:
             # These commands get no login from ghr, but one may already be in the environment.
-            held = {env.get("GHR_PINNED_HOST", "github.com")} if pinned else ambient_hosts() if "ext" in " ".join(args) else set()
+            held = {env.get("GHR_PINNED_HOST", "github.com")} if pinned else (
+                ambient_hosts() if {"extension", "extensions", "ext"} & set(alias_expansion(list(args))) else set())
             if held:
                 check_extension(args, held)
             return env, None, {"source": "none", "detail": "ghr does not route this command. gh uses its own state."}
