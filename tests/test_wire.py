@@ -236,8 +236,13 @@ class WireTests(unittest.TestCase):
             server.seen.clear()
             if logins:
                 self.write_logins(folder, logins)
-            values = {key: value.format(root=self.root) for key, value in env.items()}
-            result = subprocess.run(command, cwd=self.root / place, env={**self.env, "GH_CONFIG_DIR": str(folder), **values},
+            # Commands such as repo rename edit the checkout, so each one gets fresh copies.
+            fresh = folder / "work"
+            shutil.rmtree(fresh, ignore_errors=True)
+            for name in {place, *(n for n in ("hub", "tenant") if any("{root}" in v for v in env.values()))}:
+                shutil.copytree(self.root / name, fresh / name)
+            values = {key: value.format(root=fresh) for key, value in env.items()}
+            result = subprocess.run(command, cwd=fresh / place, env={**self.env, "GH_CONFIG_DIR": str(folder), **values},
                                     capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             self.assertNotIn("Traceback", result.stderr)
             return [(normalize_host(host.split(":")[0]), auth.split()[-1] if auth else None) for host, auth in server.seen]
