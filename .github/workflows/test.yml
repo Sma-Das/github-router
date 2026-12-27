@@ -35,3 +35,22 @@ jobs:
       - run: npm run test:demo
       - run: npm run build:demo
       - run: node --check demo/dist/app.js
+
+  homebrew:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the formula from this commit
+        run: |
+          git switch -c formula-test
+          brew tap-new --no-git local/ghr
+          sed "s#https://github.com/Sma-Das/github-router.git\", branch: \"main\"#file://$PWD\", branch: \"formula-test\"#" \
+            Formula/ghr.rb > "$(brew --repository local/ghr)/Formula/ghr.rb"
+          grep 'head "file://' "$(brew --repository local/ghr)/Formula/ghr.rb"
+          brew install --HEAD local/ghr/ghr
+          brew test --HEAD local/ghr/ghr
+      - name: Use stable paths that survive an upgrade
+        run: |
+          ghr shim install --dir "$RUNNER_TEMP/shims"
+          grep "$(brew --prefix)/opt/ghr/libexec/bin/python" "$RUNNER_TEMP/shims/gh"
+          cd / && PATH="$RUNNER_TEMP/shims:$PATH" gh --version
