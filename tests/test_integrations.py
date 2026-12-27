@@ -106,6 +106,14 @@ class IntegrationTests(Sandbox):
         host = self.read()["sourceControlHosts"]["github"]["hosts"]["github.com"]
         self.assertEqual((host.get("account"), host["owners"], host["repositories"]), (None, {}, {"mine/own": "user-2"}))
 
+    def test_damaged_sync_record_is_ignored(self):
+        self.write({})
+        self.rules()
+        for text in ('{"github.com": {"owners": []}}', "[]", "{", '{"github.com": 1}'):
+            (core.config_path().parent / "t3code-synced.json").write_text(text)
+            integrations.sync()
+            self.assertEqual(json.loads((core.config_path().parent / "t3code-synced.json").read_text())["github.com"]["account"], "user-1")
+
     def test_doctor_reports_rules_only_t3_has(self):
         self.write({"sourceControlHosts": {"github": {"hosts": {"github.com": {"owners": {"extra": "user-2"}}}}}})
         self.rules()

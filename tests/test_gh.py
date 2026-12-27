@@ -252,10 +252,15 @@ class ShimTests(Sandbox):
         with patch.object(core, "capture", side_effect=AssertionError("ssh must not run")):
             self.assertEqual(core.ssh_host("-oproxycommand=evil"), "-oproxycommand=evil")
 
-    def test_unreadable_remote_warns(self):
+    def test_unreadable_remote_warns_if_there_are_several_hosts(self):
         path = self.repo("odd")
         self.run_cmd("git", "-C", str(path), "remote", "set-url", "origin", "https://github.com/only-one-part")
-        self.assertIn("this checkout's remotes", self.gh("pr", "list", cwd=path).stderr)
+        self.assertEqual(self.token("pr", "list", cwd=path), "fixture-token-user-1")
+        with core.edit_config() as data:
+            data["owners"].append({"owner": "*", "host": "tenant.ghe.com", "account": "user-2"})
+        result = self.gh("pr", "list", cwd=path)
+        self.assertIn("this checkout's remotes", result.stderr)
+        self.assertIsNone(json.loads(result.stdout)["token"])
 
     def test_remotes_without_a_login_are_skipped_like_gh_does(self):
         path = self.repo("fork", "acme")
@@ -329,6 +334,26 @@ class ShimTests(Sandbox):
         self.assertIn("username=user-2", self.credential(here, "someone/there.git", GIT_DIR=str(there / ".git")))
         self.assertIn("username=user-1", self.credential(here, "someone/here.git", GIT_DIR=".git"))
         self.assertEqual(self.token("pr", "list", cwd=here, GIT_DIR=str(there / ".git")), "fixture-token-user-2")
+
+    def test_git_dir_of_a_linked_worktree(self):
+        main = self.repo("main", "acme")
+        self.run_cmd("git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-qm", "x")
+        self.run_cmd("git", "-C", str(main), "worktree", "add", "-q", str(self.root / "linked"))
+        core.add_mapping(self.root / "linked", "github.com", "user-1")
+        private = str(main / ".git" / "worktrees" / "linked")
+        self.assertEqual(self.token("pr", "list", GIT_DIR=private), "fixture-token-user-1")
+        self.assertEqual(self.token("pr", "list", GIT_DIR=str(main / ".git")), "fixture-token-user-2")
+        self.assertEqual(self.token("pr", "list", cwd=main / ".git"), "fixture-token-user-2")
+        separate = self.root / "sep"
+        self.run_cmd("git", "init", "-q", f"--separate-git-dir={self.root}/elsewhere", str(separate))
+        self.run_cmd("git", "-C", str(separate), "remote", "add", "origin", "https://github.com/acme/s.git")
+        self.assertEqual(self.token("pr", "list", GIT_DIR=str(self.root / "elsewhere")), "fixture-token-user-2")
+
+    def test_alias_cannot_switch_the_shared_login(self):
+        config = self.root / "gh-config"
+        config.mkdir()
+        (config / "config.yml").write_text("aliases:\n    sw: auth switch\n")
+        self.assertEqual(self.run_cmd("gh", "sw", check=False, input="", env={**os.environ, "GH_CONFIG_DIR": str(config)}).returncode, 4)
 
     def test_ssh_alias_case_is_kept(self):
         ssh = self.bin / "ssh"

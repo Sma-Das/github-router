@@ -247,7 +247,7 @@ def ssh_host(host):
 
 def parse_remote(url):
     if "://" in url:
-        parsed = urlsplit(url)
+        parsed = urlsplit(re.sub(r"^git\+", "", url, flags=re.IGNORECASE))
         if parsed.scheme not in ("https", "http", "ssh", "git") or not parsed.hostname:
             return None
         # SSH matches aliases by exact case, and urlsplit lowercases the hostname.
@@ -277,24 +277,32 @@ def repository(path):
     if not result.returncode:
         root = canonical(result.stdout.strip())
     else:
-        bare = run(path, "rev-parse", "--is-bare-repository", "--absolute-git-dir").stdout.splitlines()
-        if len(bare) != 2 or bare[0] != "true":
+        # A bare repository, or a folder inside a .git folder. gh reads remotes in both.
+        found = run(path, "rev-parse", "--absolute-git-dir").stdout.strip()
+        if not found:
             return None
-        root = canonical(bare[1])
+        root = canonical(found)
+        if root.name == ".git":
+            root = root.parent
+        elif (root / "gitdir").is_file():  # The private folder of a linked worktree.
+            linked = Path((root / "gitdir").read_text().strip()).parent
+            root = canonical(linked) if linked.is_dir() else root
     common = run(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common_dir = canonical(common.stdout.strip()) if not common.returncode else root / ".git"
     # Linked worktrees inherit the mapping of their primary checkout.
     primary = common_dir.parent if common_dir.name == ".git" else root
-    remotes, names = [], []
+    remotes, names, local = [], [], set()
     for line in run(root, "remote", "-v").stdout.splitlines():
         match = re.match(r"(\S+)\t(.+) \((fetch|push)\)", line)
         if not match:
             continue
         names.append(match[1])
+        if re.match(r"[/.~]|file:", match[2]):
+            local.add(match[1])  # A folder on this machine. gh ignores it.
         remote = parse_remote(match[2])
         if remote:
             remotes.append(dict(remote, name=match[1], direction=match[3]))
-    unreadable = sorted(set(names) - {remote["name"] for remote in remotes})
+    unreadable = sorted(set(names) - {remote["name"] for remote in remotes} - local)
     return {"path": str(root), "primary": str(primary), "remotes": remotes,
             **({"unreadable": unreadable} if unreadable else {})}
 
@@ -305,7 +313,6 @@ def git_dir_repository():
     if not value:
         return None
     folder = canonical(value)
-    folder = folder.parent if folder.name == ".git" else folder
     return repository(folder) if folder.is_dir() else None
 
 

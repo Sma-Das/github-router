@@ -189,7 +189,10 @@ class T3Code(Integration):
             data = json.loads(read_text(self.record_path()) or "{}")
         except ValueError:
             return {}
-        return data if isinstance(data, dict) and all(isinstance(v, dict) for v in data.values()) else {}
+        valid = isinstance(data, dict) and all(
+            isinstance(entry, dict) and all(isinstance(entry.get(kind, {}), dict) for kind in ("owners", "repositories"))
+            for entry in data.values())
+        return data if valid else {}
 
     def written(self):
         text = json.dumps(self.rules(), indent=2, sort_keys=True) + "\n"

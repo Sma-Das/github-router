@@ -110,6 +110,28 @@ attestation verify README --owner acme --hostname tenant.ghe.com
 browse -n -R tenant.ghe.com/corp/app
 project link 1 --owner acme --repo tenant.ghe.com/corp/app
 project link 1 --owner acme
+label clone tenant.ghe.com/o/r
+label clone acme/app
+issue transfer 1 tenant.ghe.com/o/r
+issue create --title x --body y --parent https://tenant.ghe.com/o/r/issues/1
+issue close 1 --duplicate-of https://tenant.ghe.com/o/r/issues/1
+issue edit 1 --add-sub-issue https://other.corp/o/r/issues/1
+issue develop 1 --branch-repo tenant.ghe.com/o/r --name x
+pr view https://tenant.ghe.com/o/r/issues/3
+pr close https://tenant.ghe.com/o/r/tree/main
+pr checkout https://github.com/o/r
+pr comment ssh://git@tenant.ghe.com/o/r --body x
+pr view tenant.ghe.com/o/r
+variable set X -b y
+variable delete X
+pr list -R tenant@tenant.ghe.com:o/r
+repo view tenant@tenant.ghe.com:o/r
+pr list --repo acme/app --repo=
+repo create acme/new --private --template tenant.ghe.com/o/r
+repo edit --homepage https://tenant.ghe.com/a/b
+commented
+continued
+dollar -R tenant.ghe.com/o/r
 skill search x
 preview prompter
 co 1
@@ -196,10 +218,18 @@ class WireTests(unittest.TestCase):
                    "PATH": os.pathsep.join([str(root / "shims"), str(Path(REAL).parent), base["PATH"]])}
         for name, urls in {"hub": ["https://github.com/me/mine.git"], "tenant": ["https://tenant.ghe.com/corp/app.git"],
                            "ghes": ["https://git.example.com/corp/app.git"], "none": [],
+                           "plus": ["git+ssh://git@tenant.ghe.com/corp/app.git", "https://github.com/up/stream.git"],
+                           "gitlab": ["https://github.com/me/mine.git", "https://gitlab.com/me/mine.git"],
                            "mixed": ["https://tenant.ghe.com/corp/app.git", "https://github.com/up/stream.git"]}.items():
             subprocess.run(["git", "init", "-q", str(root / name)] if urls else ["mkdir", str(root / name)], check=True, env=cls.env)
             for remote, url in zip(("origin", "upstream"), urls):
                 subprocess.run(["git", "-C", str(root / name), "remote", "add", remote, url], check=True, env=cls.env)
+        # The default remote is not the one gh sorts first.
+        shutil.copytree(root / "mixed", root / "resolved")
+        subprocess.run(["git", "-C", str(root / "resolved"), "config", "remote.origin.gh-resolved", "base"], check=True, env=cls.env)
+        shutil.copytree(root / "tenant", root / "main")
+        subprocess.run(["git", "-C", str(root / "main"), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+                        "--allow-empty", "-m", "x"], check=True, env=cls.env)
         (root / "ghr.json").write_text(json.dumps({"version": 1, "mappings": [], "owners": [
             {"owner": "*", "host": host, "account": logins[1]} for host, logins in LOGINS.items()]}))
         subprocess.run([sys.executable, "-m", "ghr", "shim", "install", "--dir", str(root / "shims")],
@@ -212,7 +242,10 @@ class WireTests(unittest.TestCase):
             (folder / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {folder}/s\naliases:\n'
                                                "    tme: api --hostname tenant.ghe.com user\n"
                                                "    tpr: pr list -R tenant.ghe.com/$1\n"
-                                               "    shellalias: '!gh api --hostname tenant.ghe.com user'\n")
+                                               "    shellalias: '!gh api --hostname tenant.ghe.com user'\n"
+                                               "    commented: pr list # -R acme/app\n"
+                                               "    continued: api\n        --hostname tenant.ghe.com user\n"
+                                               "    dollar: pr list --search $x\n")
             server = Server(str(folder / "s"), Recorder)
             server.seen = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -239,7 +272,7 @@ class WireTests(unittest.TestCase):
             # Commands such as repo rename edit the checkout, so each one gets fresh copies.
             fresh = folder / "work"
             shutil.rmtree(fresh, ignore_errors=True)
-            for name in {place, *(n for n in ("hub", "tenant") if any("{root}" in v for v in env.values()))}:
+            for name in {place.split("/")[0], *(n for n in ("hub", "tenant") if any("{root}" in v for v in env.values()))}:
                 shutil.copytree(self.root / name, fresh / name)
             values = {key: value.format(root=fresh) for key, value in env.items()}
             result = subprocess.run(command, cwd=fresh / place, env={**self.env, "GH_CONFIG_DIR": str(folder), **values},
@@ -268,12 +301,16 @@ class WireTests(unittest.TestCase):
         self.check([(place, {}, ["gh", *line.split()])
                     for place in ("hub", "tenant", "ghes", "none", "mixed") for line in COMMANDS])
 
+    def test_unusual_checkouts(self):
+        self.check([(place, {}, ["gh", *line.split()]) for place in ("resolved", "plus", "tenant/.git") for line in
+                    ("pr list", "issue list", "run list", "variable set X -b y", "variable list", "secret list", "repo view", "api user")])
+
     def test_environment_variables_do_not_redirect_a_login(self):
         self.check([(place, env, ["gh", *line.split()]) for place, env, line in EXTRA])
 
     def test_pinned_logins_stay_on_their_host(self):
         ghr = [sys.executable, "-m", "ghr"]
-        self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in PINNED
+        self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in [*PINNED, "label clone tenant.ghe.com/o/r", "shellalias"]
                     for start in (["gh", "--"], ["exec", "--", "gh"])])
 
     def test_unlisted_github_login_and_mixed_remotes(self):
@@ -295,11 +332,14 @@ class WireTests(unittest.TestCase):
         only = {"github.com": LOGINS["github.com"]}
         rules = self.root / "one.json"
         rules.write_text(json.dumps({"version": 1, "mappings": [], "owners": [{"owner": "*", "host": "github.com", "account": "gh-rule"}]}))
-        for line in ("pr list", "secret list --user", "repo fork --org acme", "repo list", "repo view x", "project list --owner acme", "gist list",
+        for line in ("repo edit --homepage https://example.com/docs/site", "repo create acme/new --private --homepage https://example.com/a/b",
+                     "project list", "gist view https://gist.github.com/abc123", "repo autolink create A- https://jira.example.com/browse/<num>",
+                     "pr view https://github.com/me/mine/tree/x", "label clone acme/app", "variable list", "pr list", "secret list --user", "repo fork --org acme", "repo list", "repo view x", "project list --owner acme", "gist list",
                      "event subscription list", "variable list --org acme", "repo license list", "codespace list"):
             with self.subTest(line):
-                tokens = {token for _, token in self.send("hub", {"GHR_CONFIG": str(rules)}, ["gh", *line.split()], only)}
-                self.assertEqual(tokens, {"FAKE-gh-rule"})
+                for place in ("hub", "gitlab"):
+                    seen = self.send(place, {"GHR_CONFIG": str(rules)}, ["gh", *line.split()], only)
+                    self.assertEqual({token for _, token in seen}, {"FAKE-gh-rule"}, place)
 
     def test_piped_query_reaches_gh(self):
         folder, server = self.workers.get()

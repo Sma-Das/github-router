@@ -28,6 +28,10 @@ UNROUTED = {"auth", "config", "alias", "extension", "extensions", "ext", "comple
 DEFAULT_HOST_COMMANDS = {"search", "org", "status", "ssh-key", "gpg-key"}
 # These contact the host of the repository they act on.
 REPOSITORY_COMMANDS = {"pr", "issue", "release", "run", "workflow", "label", "cache", "browse", "ruleset", "secret", "variable"}
+# Flags besides --repo that name a repository, an issue, or a pull request.
+REPOSITORY_FLAGS = {"branch-repo", "template", "parent", "source", "duplicate-of", "resource", "blocked-by", "blocking",
+                    "add-sub-issue", "add-blocked-by", "add-blocking", "remove-sub-issue", "remove-blocked-by", "remove-blocking",
+                    "R", "repo"}
 # These accept -o for an organization. Elsewhere -o is an output file.
 ORG_SHORT_FLAG = {"attestation", "codespace", "ruleset", "secret", "status", "variable"}
 REPO_POSITIONAL = {"view", "clone", "edit", "delete", "archive", "unarchive", "fork", "sync", "create", "set-default"}
@@ -68,6 +72,10 @@ def value_flags(words):
 class UnsureError(RouterError):
     """ghr cannot tell which host gh will contact, so it must not hand over a login."""
 
+    def __init__(self, what, firm=False):
+        super().__init__(what)
+        self.firm = firm  # The command names something that no login should go to.
+
 
 class Target:
     """What a command acts on: a repository, or an owner when only that is known."""
@@ -105,7 +113,7 @@ def parse_slug(value):
         if len(parts) >= 2 and SLUG.fullmatch("/".join(parts[:2])):
             return Target(parts[0], parts[1].removesuffix(".git"), host)
         return None
-    remote = parse_remote(value) if re.match(r"[\w.-]+@", value) else None
+    remote = parse_remote(value) if value.startswith("git@") else None  # The only user gh accepts here.
     if remote:
         owner, repo = remote["repo"].split("/")
         return Target(owner, repo, remote["host"])
@@ -207,9 +215,9 @@ class Command:
         self.sub = full[1] if len(full) > 1 else next(iter(self.words[1:]), None)
 
     def flag(self, *names):
-        """Return the last value, which is the one gh uses."""
-        found = [value for name, value in self.flags if name in names and value]
-        return found[-1] if found else None
+        """Return the last value, which is the one gh uses even if it is empty."""
+        found = [value for name, value in self.flags if name in names]
+        return (found[-1] or None) if found else None
 
     @property
     def endpoint(self):
@@ -227,13 +235,29 @@ class Command:
     def urls(self):
         return [word for word in self.words[2:] if "://" in word]
 
-    def mentioned_hosts(self):
-        """Return every host that appears anywhere on the command line."""
+    def item_url(self):
+        """Return a pull request or issue URL. gh reads any other URL as a branch name."""
+        kinds = {"pr": "pull", "issue": "issues|pull"}.get(self.group)
+        return next((url for url in self.urls() if kinds and re.match(rf"https?://[^/]+/[^/]+/[^/]+/(?:{kinds})/\d+", url, re.IGNORECASE)), None)
+
+    def second_repository(self):
+        """Return the other repository of a command that contacts two."""
+        if (self.group, self.sub) == ("label", "clone"):
+            return self.words[2] if len(self.words) > 2 else None
+        if (self.group, self.sub) == ("issue", "transfer"):
+            return self.words[3] if len(self.words) > 3 else None
+        return None
+
+    def mentioned_hosts(self, known):
+        """Return the hosts named anywhere on the command line that a login could go to."""
         found = {self.hostname()} - {None}
         for value in [*self.words[1:], *(value for _, value in self.flags)]:
-            target = parse_slug(value) if "/" in value else None
-            # Without a dot, a/b/c is more likely a file path than a host.
-            if target and target.host and ("." in target.host or "://" in value):
+            for text in re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*", value):
+                if "." in text and normalize_host(text) in known:
+                    found.add(normalize_host(text))
+        for value in (value for name, value in self.flags if name in REPOSITORY_FLAGS):
+            target = parse_slug(value) if value else None
+            if target and target.host:
                 found.add(target.host)
         return found
 
@@ -248,8 +272,8 @@ class Command:
             if "://" in self.endpoint:
                 return parse_slug(self.endpoint)
             return parse_endpoint(self.endpoint, fields=self.fields())
-        if self.group in ("pr", "issue") and self.urls():
-            return parse_slug(self.urls()[0])  # gh prefers a URL to --repo.
+        if self.item_url():
+            return parse_slug(self.item_url())  # gh prefers it to --repo.
         if self.repo_flag() and self.group != "repo":
             return parse_slug(self.repo_flag())
         owner = self.flag("org", "owner")
@@ -265,7 +289,7 @@ class Command:
             return parse_slug(self.repo_flag()) if self.repo_flag() else None
         if self.group == "search":
             return parse_search(" ".join(self.words[2:]))
-        return parse_slug(self.urls()[0]) if self.urls() else None
+        return parse_slug(self.urls()[0]) if self.urls() and self.group not in ("pr", "issue") else None
 
 
 def alias_expansion(args):
@@ -276,13 +300,25 @@ def alias_expansion(args):
         lines = Path(folder, "config.yml").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return args
-    inside, known = False, {}
+    inside, known, name, depth = False, {}, None, None
     for line in lines:
-        if re.match(r"\S", line):
-            inside = line.startswith("aliases:")
-        match = re.match(r"\s+[\"']?([^:\"']+)[\"']?:\s*(.*)", line) if inside else None
+        if re.match(r"[^\s#]", line):
+            inside, name = line.startswith("aliases:"), None
+            if inside and line[len("aliases:"):].strip():
+                raise UnsureError("gh aliases")
+            continue
+        indent = len(line) - len(line.lstrip())
+        if not inside or not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if depth is not None and indent > depth:
+            if name:
+                known[name] = "|"  # A value on several lines.
+            continue
+        match = re.match(r"\s+[\"']?([^:\"']+)[\"']?:\s*(.*)", line)
+        name, depth = (match[1], indent) if match else (None, indent)
         if match:
-            known[match[1]] = match[2].strip()
+            value = match[2].strip()
+            known[name] = value if value[:1] in ("'", '"') else re.sub(r"\s+#.*", "", value)
     for size in range(len(args), 0, -1):
         text = known.get(" ".join(args[:size]))
         if text is None:
@@ -295,7 +331,8 @@ def alias_expansion(args):
             return None
         rest, extra = args[size:], []
         for number, value in enumerate(rest, 1):
-            if f"${number}" in text:
+            # gh appends arguments only if the alias has no placeholder left.
+            if "$" in text:
                 text = text.replace(f"${number}", value)
             else:
                 extra.append(value)
@@ -358,7 +395,17 @@ def known_hosts():
     return set(login_file()) | {rule["host"] for rule in [*config["mappings"], *config.get("owners", [])]}
 
 
-def base_repository(repo, host=None):
+def host_of(url):
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise UnsureError("this URL")
+    return normalize_host(re.sub(r"^www\.", "", host))
+
+
+def base_repository(repo, host=None, defaults=True):
     """Choose the remote gh would use for a checkout without prompting."""
     remotes = [r for r in (repo or {}).get("remotes", []) if r["direction"] == "fetch"]
     if host:
@@ -369,7 +416,7 @@ def base_repository(repo, host=None):
         remotes = [r for r in remotes if r["host"] in signed_in] or remotes
     if not remotes:
         return None
-    resolved = git(repo["path"], "config", "--get-regexp", r"^remote\..*\.gh-resolved$").stdout
+    resolved = git(repo["path"], "config", "--get-regexp", r"^remote\..*\.gh-resolved$").stdout if defaults else ""
     order = {"upstream": 0, "github": 1, "origin": 2}
     remotes.sort(key=lambda r: order.get(r["name"].lower(), 3))
     values = dict(line.partition(" ")[::2] for line in resolved.splitlines())
@@ -394,7 +441,7 @@ def destination(command, repo):
     if command.group == "api":
         absolute, host = url_host(command)
         if absolute and not host:
-            raise UnsureError("this URL")
+            raise UnsureError("this URL", firm=True)
         host = host or command.hostname() or default
         if target is None and not absolute and os.environ.get("GH_REPO"):
             target = parse_slug(os.environ["GH_REPO"])
@@ -406,35 +453,56 @@ def destination(command, repo):
         return default, target if target and target.host in (None, default) else base_repository(repo, default)
 
     # Every place that can name a repository. One that ghr cannot read could be on any host.
-    named = [command.repo_flag(), *(command.urls() if command.group in ("pr", "issue", "repo", "gist") else [])]
+    named = [command.item_url() or command.repo_flag()]
+    if command.group == "repo" and command.sub in REPO_POSITIONAL:
+        named += command.urls()
     if not any(named) and not (command.group == "repo" and command.sub in REPO_POSITIONAL | {"list"}):
         named.append(os.environ.get("GH_REPO"))
         target = target or (parse_slug(named[-1]) if named[-1] else None)
-    explicit = [parse_slug(value) for value in named if value]
+    explicit = [parse_slug(value) for value in [*named, command.second_repository()] if value]
     if None in explicit:
         raise UnsureError("the repository in this command")
     hosts = {t.host or default for t in explicit}
 
-    base = base_repository(repo, pinned)
+    known = known_hosts() | {"github.com", default}
+    # gh variable ignores the default that gh repo set-default saves.
+    defaults = command.group != "variable"
+    base = base_repository(repo, pinned, defaults)
+    if repo and repo.get("unreadable") and not any(named) and (len(known) > 1 or not repo["remotes"]):
+        raise UnsureError("this checkout's remotes")
     scoped = command.group in ("ruleset", "secret", "variable") and command.flag("org", "o", "user", "u") is not None
     scoped = scoped or any(name in ("user", "u") for name, _ in command.flags)
     if command.group in REPOSITORY_COMMANDS and not scoped:
-        if not hosts:
-            if repo and repo.get("unreadable") and not repo["remotes"]:
-                raise UnsureError("this checkout's remotes")
-            hosts = {base.host if base else default}
+        if not any(named):
+            hosts.add(base.host if base else default)
+        # gh may contact the host of a URL, or read the URL as a branch name and contact the checkout's host.
+        for url in command.urls():
+            hosts.add(host_of(url))
+        for value in (value for name, value in command.flags if name in REPOSITORY_FLAGS and "://" in value):
+            hosts.add(host_of(value))
     elif command.group == "repo" and command.sub in ("view", "clone") and target and target.repo:
         hosts = {target.host or default}
     else:
         # Anything else might use gh's default host, the checkout's host, or both.
-        hosts |= {default, *command.mentioned_hosts()}
-        hosts |= {r["host"] for r in (repo or {}).get("remotes", []) if pinned in (None, r["host"])}
+        hosts |= {default, *command.mentioned_hosts(known)}
+        hosts |= {r["host"] for r in (repo or {}).get("remotes", []) if r["host"] in known and pinned in (None, r["host"])}
         if not command.known:
             hosts |= known_hosts()
     if len(hosts) != 1:
         raise UnsureError("this command")
     host = next(iter(hosts))
-    return host, target if target and target.host in (None, host) else base_repository(repo, host)
+    return host, target if target and target.host in (None, host) else base_repository(repo, host, defaults)
+
+
+def only_github(args, repo):
+    """Return True if a github.com token cannot reach another host.
+
+    gh sends GH_TOKEN to github.com and *.ghe.com only. Without a tenant in sight, a wrong guess is harmless.
+    """
+    if known_hosts() | {default_host()} != {"github.com"}:
+        return False
+    text = " ".join([*args, os.environ.get("GH_REPO", "")]).lower()
+    return "ghe.com" not in text and not any(r["host"].endswith(".ghe.com") for r in (repo or {}).get("remotes", []))
 
 
 def unrouted(command):
@@ -453,8 +521,16 @@ def contact(args, cwd="."):
     if command is None or unrouted(command):
         return None
     # gh follows GIT_DIR.
-    repo = git_dir_repository() or repository(canonical(cwd))
-    return (command, *destination(command, repo), repo)
+    repo = git_dir_repository() if os.environ.get("GIT_DIR") else repository(canonical(cwd))
+    try:
+        if repo is None and os.environ.get("GIT_DIR"):
+            raise UnsureError("the repository in GIT_DIR")
+        return (command, *destination(command, repo), repo)
+    except UnsureError as error:
+        if error.firm or not only_github(args, repo):
+            raise
+        target = command.target()
+        return command, "github.com", target if target and target.host in (None, "github.com") else base_repository(repo, "github.com"), repo
 
 
 def select(contacted, cwd="."):
@@ -530,6 +606,8 @@ def decide(args, cwd="."):
     unsure = None
     try:
         contacted = contact(args, cwd)
+        if pinned and alias_expansion(list(args)) is None and len(known_hosts()) > 1 and not shim_status()["active"]:
+            raise UnsureError("this shell alias")  # Without the shim, nothing checks the commands inside it.
         if not contacted:
             return env, None, {"source": "none", "detail": "ghr does not route this command. gh uses its own state."}
         host = contacted[1]
@@ -580,6 +658,10 @@ def environment(args, cwd="."):
 
 def refuse_switch(args):
     """Stop agents from changing the login that every other process shares."""
+    try:
+        args = alias_expansion(list(args)) or []
+    except UnsureError:
+        pass
     if args[:1] == ["auth"] and "switch" in args and os.environ.get("GHR_BYPASS") != "1" and not sys.stdin.isatty():
         raise RouterError("gh auth switch changes the login for every running agent. ghr already picks the login "
                           "for each repository, so run the command you need directly. Set GHR_BYPASS=1 to switch anyway.")
