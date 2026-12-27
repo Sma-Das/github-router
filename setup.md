@@ -6,7 +6,7 @@ Use the user's existing account and folder choices. Ask for missing choices when
 
 ## 1. Inspect the machine
 
-Check the operating system and whether `ghr`, `gh`, Git, Homebrew, Python, pipx, and Tailscale are available. Reuse an existing working installation. Read the [README](https://github.com/Sma-Das/AccountDeck/blob/main/packages/github-router/README.md) for the current commands and behavior.
+Check the operating system and whether `ghr`, `gh`, Git, Homebrew, Python, pipx, and Tailscale are available. Reuse an existing working installation. Read the [README](https://github.com/Sma-Das/github-router/blob/main/README.md) for the current commands and behavior.
 
 For SSH setup, inspect the effective SSH configuration and use the user's exact alias. An alias such as `work-mac.local` may map to a LAN address, another username, and a specific identity file. On macOS, include Homebrew's binary directory in the command environment. Keychain credentials can be available in the logged-in GUI session while unavailable over SSH; run the dashboard and seeding service in that user's GUI launchd domain when that is the case.
 
@@ -17,20 +17,20 @@ If the user already supplied workspace folders, scan those. Otherwise, look for 
 Prefer Homebrew when it is already installed:
 
 ```sh
-brew tap Sma-Das/accountdeck https://github.com/Sma-Das/AccountDeck.git
-brew install --HEAD Sma-Das/accountdeck/ghr
+brew tap Sma-Das/github-router https://github.com/Sma-Das/github-router
+brew install --HEAD Sma-Das/github-router/ghr
 ```
 
 The formula installs GitHub CLI and Python as dependencies. If `ghr` is already installed through this tap but lacks the needed commands, update it with:
 
 ```sh
-brew upgrade --fetch-HEAD Sma-Das/accountdeck/ghr
+brew upgrade --fetch-HEAD Sma-Das/github-router/ghr
 ```
 
 If Homebrew is unavailable and pipx is installed, use:
 
 ```sh
-pipx install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
+pipx install git+https://github.com/Sma-Das/github-router
 ```
 
 For an existing pipx installation, use `pipx upgrade github-account-router`. Ensure pipx's executable directory is on PATH for the current session as well as future shells.
@@ -39,7 +39,7 @@ If neither installer is available, use an existing Python 3.9+ to create a virtu
 
 ```sh
 python3 -m venv "$HOME/.local/share/ghr/venv"
-"$HOME/.local/share/ghr/venv/bin/python" -m pip install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
+"$HOME/.local/share/ghr/venv/bin/python" -m pip install git+https://github.com/Sma-Das/github-router
 ```
 
 Use that environment's `bin/ghr` executable in subsequent commands, or add a launcher in the user's executable directory. Install GitHub CLI using the operating system's supported package manager if it is missing. Git 2.31+ is required.
@@ -71,7 +71,22 @@ Repeat for additional accounts, choosing the intended account in the browser eac
 
 Manage sign-ins before launching concurrent agents. Account routing uses stored credentials by username; never use `gh auth switch` as part of setup or agent operation. Keep tokens out of terminal output, files, chat, and repository instructions.
 
-## 4. Assign folders to accounts
+## 4. Set the owner rules
+
+Ask the user which login is the default and which owners need another one. Do not guess from repository names. Then run:
+
+```sh
+ghr init --default PERSONAL_USER --owner COMPANY=WORK_USER
+ghr doctor
+```
+
+This installs the `gh` shim, sets the global Git helper for `github.com`, and copies the rules to T3 Code if it is installed. Tell the user before you run it that it replaces their current Git helper for that host. Use `--no-git`, `--no-shim`, or `--no-sync` to skip a part.
+
+Fix each FAIL line that `ghr doctor` prints. If it says the shim is not first on PATH, fix the user's shell profile and ask them to restart their agent apps. If you upgraded an older `ghr`, run `ghr setup --repair`.
+
+If owner rules cover everything the user needs, go to step 6. Steps 5a and 5b are for checkouts where the owner does not decide the login.
+
+## 5a. Add folder routes where owners are not enough
 
 Scan each workspace:
 
@@ -96,7 +111,7 @@ Inspect each checkout's remotes separately. Migration work may require multiple 
 
 HTTPS Git remotes use this router. SSH remotes use SSH keys. If the user wants Git routing for an SSH checkout, change its fetch and any separate push URLs to HTTPS while preserving their host, owner, and repository. Otherwise, retain SSH and use the router for GitHub API commands and agent launches.
 
-## 5. Configure and verify Git routing
+## 5b. Configure and verify Git routing for those folders
 
 For each chosen checkout, configure its host-specific helper:
 
@@ -159,16 +174,16 @@ ghr exec --path /absolute/path/to/personal-repo -- claude
 ghr exec --path /absolute/path/to/company-repo -- opencode
 ```
 
-Each process has one selected account and host. An operation targeting another account must use a fresh `ghr exec --path TARGET -- COMMAND` or `ghr gh --path TARGET -- SUBCOMMAND`. Plain `gh` outside a wrapped process still uses its usual account selection.
+Each process has one selected account and host. An operation targeting another account must use a fresh `ghr exec --path TARGET -- COMMAND` or `ghr gh --path TARGET -- SUBCOMMAND`. Outside a wrapped process, plain `gh` follows the rules through the shim.
 
 Configured Git remotes can use different identities inside one wrapped agent. For API operations in migration checkouts, give the agent `ghr gh --path REPO --remote NAME -- SUBCOMMAND` commands. A temporary `--account USER` override selects an account for just that process and does not rewrite its saved routes.
 
-Use [docs/agent-instructions.md](https://github.com/Sma-Das/AccountDeck/blob/main/packages/github-router/docs/agent-instructions.md) as the text for the user's existing repository-level agent instructions. Merge the relevant instructions into that file if the user wants automatic routing for agents already launched elsewhere.
+Agents need no special commands once the shim is active. To add a short note to an agent's global instruction file, ask the user, then run `ghr sync claude-code`, `codex`, `opencode`, or `gemini`. For any other agent, use the text in [docs/agent-instructions.md](https://github.com/Sma-Das/github-router/blob/main/docs/agent-instructions.md).
 
 Finish with a short report containing:
 
 - The installed executable and version.
-- The folder-to-account mappings and Git configuration scope.
+- The owner rules, folder routes, and Git configuration scope.
 - The verification results and any outstanding browser sign-in or Tailscale step.
 - The full dashboard session URL and how to stop its process.
 - Agent launch commands using the user's real paths.

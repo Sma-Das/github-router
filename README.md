@@ -1,286 +1,107 @@
-# GitHub account router
+# ghr, a GitHub account router
 
-This package is the `ghr` CLI and compatible paired-computer service in [AccountDeck](../../README.md). Run the checkout and development commands below from `packages/github-router`. The React app at the repository root is the combined interface.
+Use several GitHub logins on one machine without `gh auth switch`. `ghr` picks the login for each `gh` and `git` command from the repository it targets, so agents and terminals can work with different accounts at the same time.
 
-[Try the interactive demo](https://github-account-router-demo.vercel.app) · [Automatic setup guide](setup.md)
-
-## Set it up with your coding agent
-
-Give this prompt to a coding agent with terminal access to the machine where your repositories live:
-
-```text
-Set up GitHub account router on this machine. Fetch and follow:
-https://raw.githubusercontent.com/Sma-Das/AccountDeck/main/packages/github-router/setup.md
-
-Install ghr, discover my signed-in GitHub accounts and workspace repositories,
-map my chosen folders to the right accounts, configure HTTPS Git routing,
-verify account selection and remote access, and start the dashboard.
-If I want remote access through Tailscale, configure Tailscale Serve and give
-me the full HTTPS dashboard session URL.
-
-Carry out the setup rather than just explaining it. Ask me only for missing
-folder-to-account choices or steps that require my browser login or Tailscale
-enablement. Use repository-scoped credentials instead of gh auth switch,
-keep GitHub tokens out of output, and finish with my actual mappings,
-verification results, dashboard URL, and agent launch commands.
+```console
+$ ghr which -- pr list --repo my-company/app
+{ "account": "me-at-work", "host": "github.com", "target": "my-company/app", "source": "owner" }
+$ ghr which -- pr list --repo me/dotfiles
+{ "account": "me", "host": "github.com", "target": "me/dotfiles", "source": "owner" }
 ```
 
-Include your workspace paths and desired account mappings with the prompt to reduce questions. The full agent setup guide is in [setup.md](setup.md).
-
-`ghr` routes GitHub authentication by local folder. Agents in different repositories can push and call the GitHub API at the same time, using different accounts, without running `gh auth switch`.
-
-The CLI includes a local web dashboard for assigning folders and inspecting upstream remotes. It uses accounts already signed into GitHub CLI. There are no runtime Python dependencies.
-
-## Interactive demo
-
-[Open the public demo](https://github-account-router-demo.vercel.app) to try the dashboard before installing. It starts with three sample GitHub accounts, six folder routes, and eight discoverable repositories.
-
-Add or edit routes, filter by account, scan sample workspaces, and generate agent launch commands. Changes are saved only in your browser. Use **Reset demo** to restore the sample data.
-
-The demo is a static Vercel deployment. It shares the local dashboard's UI but uses a browser-only mock API. It has no GitHub login, machine filesystem, credential store, or backend API.
-
-## Why account switching races
-
-`gh auth switch` changes the active account in shared GitHub CLI configuration. Agent A switches to its account, agent B switches to another account, then agent A pushes with B's credentials. A lock around the switch alone does not fix this because the operation happens later.
-
-`ghr` removes that shared write:
-
-1. An HTTPS Git credential helper resolves the working folder to a hostname and account, then reads that account's credential with `gh auth token --hostname HOST --user USER`.
-2. `ghr exec` starts each agent with its own `GH_TOKEN`, or `GH_ENTERPRISE_TOKEN`, and process-local Git helper configuration.
-3. `ghr gh` runs GitHub CLI commands with the same folder-based selection.
-
-Repository owners do not determine the login unless you say so. A repo might belong to an organization, or both accounts might have access. Map folders, or add explicit [owner rules](#owner-rules).
+It works in T3 Code, Claude Code, Codex, Cursor, and other tools that run `gh` or `git`. [Try the dashboard demo](https://github-account-router-demo.vercel.app).
 
 ## Install
 
-Requires macOS or Linux, Python 3.9+, Git 2.31+, and a current [GitHub CLI](https://cli.github.com/). The CLI must support `gh auth status --json hosts` and `gh auth token --user`.
-
-### Homebrew
-
-This repository also works as a custom Homebrew tap when you supply its URL:
+You need macOS or Linux, Python 3.9+, Git 2.31+, and [GitHub CLI](https://cli.github.com/) 2.40+.
 
 ```sh
-brew tap Sma-Das/accountdeck https://github.com/Sma-Das/AccountDeck.git
-brew install --HEAD Sma-Das/accountdeck/ghr
+# Homebrew
+brew tap Sma-Das/github-router https://github.com/Sma-Das/github-router
+brew install --HEAD Sma-Das/github-router/ghr
+
+# or pipx
+pipx install git+https://github.com/Sma-Das/github-router
 ```
 
-The HEAD formula installs the Python CLI, dashboard assets, and the `gh` dependency. It installs from `main`; there is no versioned release or Homebrew Core entry yet.
+## Set up
 
-### From a checkout
+Sign in to each account once, then run `ghr init`:
 
 ```sh
-brew install gh python@3.13
-python3 -m venv .venv
-.venv/bin/python -m pip install .
-.venv/bin/ghr --help
+gh auth login --hostname github.com   # repeat for each account
+ghr init --default me --owner my-company=me-at-work
+ghr doctor
 ```
 
-You can also use `pipx install .` if you already use pipx. Examples below assume `ghr` is on your PATH.
+`--default` is the login for every owner without its own rule. Repeat `--owner` for each exception. Restart open agent apps afterwards so they see the new `gh`.
 
-Install directly from this repository with pipx:
+`ghr init` does four things:
 
-```sh
-pipx install 'git+https://github.com/Sma-Das/AccountDeck.git#subdirectory=packages/github-router'
-```
+1. Saves the owner rules in `~/.config/ghr/config.json`.
+2. Installs a `gh` shim in `~/.local/bin`. That folder must come before the real `gh` on PATH.
+3. Sets a global Git credential helper for `https://github.com`. This replaces the helper you have for that host.
+4. Copies the rules to T3 Code if it is installed.
 
-For a versioned Homebrew release, add a tagged source archive URL and its SHA-256 to the root `Formula/ghr.rb`. Test it with `brew test ghr` before publishing.
+Skip a step with `--no-shim`, `--no-git`, or `--no-sync`.
 
-## Set up your accounts and folders
+You can also have a coding agent do it. Tell it to follow [setup.md](setup.md).
 
-Log into each account once. GitHub CLI stores the credentials, usually in the OS keychain.
+## How it picks a login
 
-```sh
-gh auth login --hostname github.com --git-protocol https
-# Repeat for your second account, selecting that account in the browser.
-ghr accounts
+For each command, `ghr` finds the target repository from `--repo`, a URL, an API path, `GH_REPO`, or the current checkout. Then it uses the first match:
 
-ghr map ~/GitHub/repo-1 --account user-1
-ghr map ~/GitHub/repo-2 --account user-1
-ghr map ~/GitHub/repo-3 --account user-2
-ghr map ~/GitHub/repo-4 --account user-2
-```
+1. A [folder route](docs/folder-routes.md) for the current checkout, if the target is one of its remotes.
+2. The rule for the target's owner.
+3. The `*` rule.
+4. No match: `gh` runs unchanged with its active login. Git over HTTPS stops with an error.
 
-Or map parent folders:
+If the matching login is signed out, the command stops with exit code 4. It never retries with another login.
 
 ```sh
-ghr map ~/work/personal --account user-1
-ghr map ~/work/company --account user-2
-```
-
-The longest matching folder path wins. An explicit repository mapping overrides a parent folder mapping. Symlinks resolve to their actual locations. Mapping a subfolder inside a checkout maps the checkout root.
-
-Linked Git worktrees inherit the route of their primary checkout, including worktrees in `/tmp`. You can map a worktree explicitly to override that inheritance.
-
-Mappings contain only paths, hostnames, and account names. They live in `~/.config/ghr/config.json`, or `$XDG_CONFIG_HOME/ghr/config.json`. Set `GHR_CONFIG` to use another file. Updates use a lock and atomic replacement so simultaneous UI and CLI changes do not lose mappings.
-
-### Owner rules
-
-Owner rules pick the account when no folder mapping applies, so new clones and `/tmp` checkouts work without a mapping:
-
-```sh
-ghr owners set my-company --account user-2
-ghr owners set '*' --account user-1
 ghr owners list
-ghr owners remove my-company
+ghr owners set another-org --account me-at-work
+ghr owners remove another-org
 ```
 
-`*` covers every owner without its own rule. Leave it out to keep unlisted owners stopping with a mapping error.
+`gh config`, `gh alias`, `gh extension`, and most `gh auth` commands run unchanged. `gh auth token` without `--user` returns the routed login's token. The shim refuses `gh auth switch` outside an interactive terminal because it would change the login for every running agent.
 
-A folder mapping still wins for the checkout's own remotes. An owner rule decides when `--repo OWNER/REPO` names a repository that is not one of those remotes, so `ghr gh --repo my-company/app -- pr list` works from any folder. If a checkout's remotes use different accounts, select one with `--remote` or `--repo`.
+### Tokens already in the environment
 
-Owner rules are stored in the same config file and managed from the CLI. The dashboard keeps them but does not show them.
+If `GH_TOKEN` holds a login that `ghr` manages, the shim replaces it when the target needs another one. If it holds any other token, such as a CI token, the shim keeps it. `GHR_BYPASS=1` turns routing off for one command.
 
-### Enable ordinary Git commands
+## Tools
 
-Inside a repository, configure routing for just that repository:
+| Tool | How ghr reaches it |
+| --- | --- |
+| T3 Code | Shim and Git helper for agent shells. `ghr sync` also copies your rules into its settings, because T3 Code picks logins itself for pull requests and issues. |
+| Claude Code, Codex, OpenCode, Gemini CLI | Shim and Git helper. `ghr sync claude-code` and the like add an optional note to the global instruction file. |
+| Cursor, VS Code, Zed, and others | Shim and Git helper, if the tool starts commands with your PATH. Run `ghr doctor` in its terminal to check. |
+
+A tool's built-in GitHub sign-in is separate, and `ghr` does not change it. See [docs/integrations.md](docs/integrations.md) for what each adapter writes and how to add one.
+
+## When something uses the wrong login
 
 ```sh
-ghr setup
-git push
+ghr doctor                                 # checks logins, PATH, Git, and tools
+ghr which -- pr list --repo OWNER/REPO     # shows the login without running the command
+GHR_DEBUG=1 gh pr list                     # prints the login, then runs
 ```
 
-For automatic routing across all your HTTPS GitHub repositories:
+## Upgrade from an older ghr
+
+Older versions saved a Git helper that starts Python inside your checkout, where a file such as `json.py` in the repository would run as code. After you upgrade, replace those helpers:
 
 ```sh
-ghr setup --global
+ghr setup --repair                  # every mapped checkout, and the global config
+ghr setup --repair --path ~/GitHub  # also every checkout below a folder
 ```
 
-This replaces the helper list for `https://github.com`, enables `credential.useHttpPath` for that host, and leaves other hosts alone. Unmapped folders stop with a mapping error. They do not fall back to your active `gh` account or another credential helper.
+`ghr doctor` checks the global helper. Existing folder routes keep working. If you installed from `Sma-Das/multi-github-account` or `Sma-Das/AccountDeck`, uninstall that version first. Your config stays in place.
 
-An existing repository-specific credential helper can override a global helper. In that repository, run `ghr setup`, or use `ghr exec`, whose process-local configuration takes precedence.
+## Dashboard
 
-Homebrew helpers use the stable `opt/ghr` path so HEAD upgrades do not leave stale Cellar paths. Other installations record their Python installation path; run setup again if you move that installation.
-
-`ghr map` saves a route. It does not edit Git configuration. `ghr exec` works without running `ghr setup`.
-
-## Run agents concurrently
-
-Start each agent for the repository it will work in:
-
-```sh
-# Terminal 1
-ghr exec --path ~/GitHub/repo-1 -- claude
-
-# Terminal 2
-ghr exec --path ~/GitHub/repo-3 -- opencode
-```
-
-Each process gets its own credentials. Its child shells inherit them, so regular HTTPS `git push` and `gh pr create` use that account. A running process keeps its selected account when you edit the route in the dashboard. Restart or run another `ghr exec` to select a new route.
-
-### Migration checkouts with multiple accounts
-
-A single checkout can fetch from one account's repository and push to another account's repository. Bind credentials to each remote target instead of changing the folder route between operations:
-
-```sh
-ghr map ~/Projects/migration --account destination-user
-ghr map ~/Projects/migration --remote source --account source-user
-ghr map ~/Projects/migration --remote destination --account destination-user
-ghr setup --path ~/Projects/migration
-
-git -C ~/Projects/migration fetch source
-git -C ~/Projects/migration push destination
-```
-
-The HTTPS helper matches the requested hostname and `OWNER/REPO` path. Once a checkout has remote-specific routes for a host, unmapped remote targets on that host stop instead of borrowing the folder's default credentials. Linked worktrees inherit these routes.
-
-Select the remote for GitHub API commands too:
-
-```sh
-ghr gh --path ~/Projects/migration --remote source -- repo view
-ghr gh --path ~/Projects/migration --remote destination -- pr create
-```
-
-This sets both the process-local token and `GH_REPO`. If one named remote has different fetch and push URLs, use `--repo OWNER/REPO` to choose the exact target. You can inspect a target with `ghr whoami --path REPO --remote NAME`, and remove one binding with `ghr unmap REPO --remote NAME`.
-
-For a one-off operation, choose an account explicitly without editing stored routes:
-
-```sh
-ghr exec --path ~/Projects/migration --account source-user -- git fetch source
-ghr gh --path ~/Projects/migration --account destination-user --repo OWNER/REPO -- pr list
-```
-
-An explicit `--account` overrides Git credential selection for that process. Without that override, a wrapped agent can use multiple configured Git remote identities while its ordinary `gh` calls use the selected default account. Its remote bindings are captured when it starts, so later mapping edits do not change an in-flight operation. Use `ghr gh --remote` for API operations targeting another account.
-
-To run individual operations:
-
-```sh
-ghr gh --path ~/GitHub/repo-1 -- pr create
-ghr exec --path ~/GitHub/repo-3 -- git push
-ghr whoami --path ~/GitHub/repo-3
-```
-
-For agents launched outside this wrapper, put the instructions in `docs/agent-instructions.md` into your agent's repository instructions. Shell aliases and prompt hooks are unreliable in non-interactive agent shells.
-
-### Account scope
-
-An agent launched with `ghr exec` has one selected account and host. Launch separate processes for repositories with different accounts. The Git helper stops if that process targets an unrelated checkout on the routed host. If an agent operates on another repo using `git -C`, `gh --repo`, `GH_REPO`, or by changing directories, run that operation through a new `ghr exec --path TARGET` or `ghr gh --path TARGET` with an explicit mapping. Folder mappings take precedence over owner rules for the checkout's own remotes.
-
-Do not call `gh auth switch`, `login`, `logout`, or `setup-git` inside concurrent agents. Manage sign-ins directly with `gh` before launching agents. `ghr gh` rejects these account-management commands.
-
-## Manage routes in the browser
-
-```sh
-ghr ui
-```
-
-The dashboard opens on `http://127.0.0.1:8765`. It shows stored accounts and folder routes. Scan a workspace to discover repositories and inspect fetch and push remotes, then assign accounts from the list. Scans skip dependency and hidden folders, check five levels deep, and stop at 200 repositories or 10,000 visited folders.
-
-The route dialog has an optional `OWNER/REPO` field for remote-specific bindings. Repository scan cards let you choose the folder default or an individual remote target, and show each remote's assigned account.
-
-The server binds only to loopback. Open its session URL once to pair a browser. The page exchanges the fragment secret for an HttpOnly, SameSite browser cookie, then uses that cookie for API requests. The plain dashboard URL works across tabs and browser restarts. Browser sessions expire after 30 days without use and renew when used. HTTPS cookies are Secure. The API rejects cross-origin requests and unexpected Host headers. GitHub tokens are never sent to the dashboard, written to its config, or returned by its account-list endpoint. No external scripts, styles, fonts, or analytics are loaded.
-
-Use `ghr ui --no-browser --port 8766` for another port, or `--port 0` for an available port. Stop with Ctrl-C. The dashboard session URL authorizes mapping changes on the hosting machine.
-
-### Access over Tailscale
-
-Use Tailscale Serve to access the dashboard from another device on your tailnet without an SSH tunnel. MagicDNS supplies the hostname; Serve terminates HTTPS and proxies to the loopback server.
-
-Find this machine's full `*.ts.net` DNS name with `tailscale status --json`, under `Self.DNSName`. Then, on the hosting machine:
-
-```sh
-ghr ui --no-browser --public-url https://YOUR-MACHINE.YOUR-TAILNET.ts.net
-```
-
-In another terminal on that same machine:
-
-```sh
-tailscale serve --bg http://127.0.0.1:8765
-```
-
-If Serve is disabled, Tailscale prints a link to enable it for your tailnet. Open the full HTTPS session URL printed by `ghr ui` once in each browser, then bookmark the plain HTTPS URL. The other device must be connected to the tailnet and allowed to reach the hosting machine. Use `--persistent-session` so paired browsers remain connected after dashboard restarts; without it, a restart requires pairing again. Clearing cookies or using a new private browsing session also requires pairing.
-
-`--public-url` adds one exact trusted HTTPS origin and host. The backend still binds only to loopback and requires a valid bearer secret or browser cookie. Browser writes require the exact dashboard origin. Cookies are signed by the dashboard session key and scoped to their origin; rotating the key invalidates them. The backend does not trust arbitrary forwarded headers. Tailscale Serve limits network access to your tailnet.
-
-Stop this Serve endpoint with `tailscale serve --https=443 off`. Mapping changes apply to folders and accounts on the hosting machine.
-
-## Multiple computers
-
-Pair other running dashboards with the computer you use as a management hub. Accounts, paths, Git settings, and remote bindings belong to their own computer. The hub forwards management requests; GitHub credentials are read and used on the computer where the agent runs.
-
-On each computer, start a dashboard with a stable session and expose it through Tailscale Serve:
-
-```sh
-ghr ui --no-browser --persistent-session --public-url https://COMPUTER.TAILNET.ts.net
-tailscale serve --bg http://127.0.0.1:8765
-```
-
-On the hub, register its full session URL:
-
-```sh
-ghr machines add work-mac --url 'https://COMPUTER.TAILNET.ts.net/#SESSION'
-ghr machines list
-ghr accounts --machine work-mac
-ghr scan --machine work-mac '~/Projects'
-ghr map --machine work-mac '~/Projects/migration' --account USER --repo OWNER/REPO
-```
-
-Quote remote paths containing `~` so your local shell does not expand them to its own home directory. Use `--repo OWNER/REPO` for remote management; remote aliases are resolved locally on the computer that owns the checkout.
-
-The dashboard's **Active computer** selector switches accounts, routes, scans, and generated commands together. **Pair a computer** registers or updates a dashboard connection. An unavailable or expired session is shown as unavailable, with no fallback to another computer. Use `ghr machines remove NAME` to forget a connection.
-
-Pairing secrets are dashboard session keys, not GitHub tokens. They are stored in `~/.config/ghr/machines.json` with owner-only permissions and are omitted from machine lists and browser responses. `--persistent-session` stores the dashboard's own key in `ui-session` beside the routing config so connections survive restarts. Agents still launch on the computer owning the checkout, using that computer's `ghr exec` command.
-
-The public demo includes separate sample computers with independent browser-local route data.
+`ghr ui` opens a local page for editing routes and owner rules, on this computer and on paired ones. See [docs/dashboard.md](docs/dashboard.md).
 
 ## Enterprise and SSH
 
@@ -305,28 +126,32 @@ git remote set-url --push origin https://github.com/OWNER/REPO.git
 
 The router does not change commit authorship. Use repository-local `user.name` and `user.email`, or Git's `includeIf`, for personal/work commit identities. Routing also does not resolve branch conflicts between agents pushing to the same branch. Give those agents separate branches and worktrees.
 
-## Remove routing
+## Limits
 
-Remove a mapping with `ghr unmap PATH --host github.com`. Remove host-specific helper configuration at the scope you configured:
+- `ghr` reads the command line. It cannot see a repository named only inside a script file or a GraphQL query read from a file or standard input. Those use the current checkout's login.
+- A tool that calls the real `gh` by its full path skips the shim.
+- `ghr` keeps logins from being mixed up. It does not stop an agent that wants another login, because every process you run can read `gh`'s stored logins. See [SECURITY.md](SECURITY.md).
+
+## Remove ghr
 
 ```sh
+ghr shim uninstall
 git config --global --unset-all credential.https://github.com.helper
 git config --global --unset-all credential.https://github.com.useHttpPath
-# Use --local inside the repo if you used repository-scoped setup.
 gh auth setup-git --hostname github.com
 ```
 
-The setup command replaces that host's previous helper list. Restore any custom helper configuration from your own backup if you used one.
+In a checkout where you ran `ghr setup`, repeat the two `git config` lines with `--local`.
 
-## Development and checks
+## Development
 
 ```sh
-python3 -m unittest discover -s tests -v
-node --check ghr/web/app.js
-ruby -c ../../Formula/ghr.rb
+python3 -m unittest discover -s tests
+npm run test:demo
+scripts/update-gh-flags.py   # after a gh release adds flags
 ```
 
-Tests invoke the real Git credential protocol with an offline `gh` fixture. They exercise concurrent account selection, ambient-token removal, linked worktrees, process pinning, concurrent mapping writes, enterprise tokens, and dashboard authorization. They do not contact GitHub or push real branches.
+The tests run real Git and an offline `gh`. They do not contact GitHub.
 
 ### Build and deploy the demo
 
@@ -340,7 +165,7 @@ python3 -m http.server 8877 --bind 127.0.0.1 --directory demo/dist
 
 Open `http://127.0.0.1:8877` to preview it. `scripts/build-demo.mjs` copies only the public UI assets and adds `demo/demo.js`, the mock API and sample data. The generated `demo/dist` directory is ignored by Git.
 
-To deploy from this package directory with your own Vercel account:
+To deploy with your own Vercel account:
 
 ```sh
 vercel --prod
@@ -348,7 +173,7 @@ vercel --prod
 
 `vercel.json` configures the static build and output directory. The demo's Content Security Policy disallows network API connections. The local Python dashboard continues to use its authenticated API.
 
-For automatic deployments, connect the Vercel project to your GitHub repository with `vercel git connect https://github.com/YOUR-USER/YOUR-REPO`. This project's hosted demo is connected to `Sma-Das/multi-github-account`, which is now archived. This demo deployment is separate from AccountDeck.
+For automatic deployments, connect the Vercel project to your GitHub repository with `vercel git connect https://github.com/YOUR-USER/YOUR-REPO`.
 
 ## Related work
 
