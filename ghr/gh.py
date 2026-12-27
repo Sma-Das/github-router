@@ -29,7 +29,7 @@ DEFAULT_HOST_COMMANDS = {"search", "org", "status", "ssh-key", "gpg-key"}
 # These contact the host of the repository they act on.
 REPOSITORY_COMMANDS = {"pr", "issue", "release", "run", "workflow", "label", "cache", "browse", "ruleset", "secret", "variable"}
 # Flags besides --repo that name a repository, an issue, or a pull request.
-REPOSITORY_FLAGS = {"branch-repo", "template", "parent", "source", "duplicate-of", "resource", "blocked-by", "blocking",
+REPOSITORY_FLAGS = {"branch-repo", "parent", "source", "duplicate-of", "resource", "blocked-by", "blocking",
                     "add-sub-issue", "add-blocked-by", "add-blocking", "remove-sub-issue", "remove-blocked-by", "remove-blocking",
                     "R", "repo"}
 # These accept -o for an organization. Elsewhere -o is an output file.
@@ -253,11 +253,20 @@ class Command:
         found = {self.hostname()} - {None}
         for value in [*self.words[1:], *(value for _, value in self.flags)]:
             for text in re.findall(r"[A-Za-z0-9][A-Za-z0-9.-]*", value):
-                if "." in text and normalize_host(text) in known:
+                if "." in text and (normalize_host(text) in known or not self.known and text.lower().endswith(".ghe.com")):
                     found.add(normalize_host(text))
-        for value in (value for name, value in self.flags if name in REPOSITORY_FLAGS and "/" in value):
-            if (self.group, self.sub) == ("repo", "create") and ("source", value) in self.flags:
-                continue  # A folder on this machine.
+        if not self.known:
+            # An extension can take a repository anywhere.
+            for value in [*self.words[1:], *(value for _, value in self.flags)]:
+                target = parse_slug(value) if "/" in value else None
+                if target and target.host and "." in target.host:
+                    found.add(target.host)
+        names = REPOSITORY_FLAGS
+        if (self.group, self.sub) == ("repo", "create"):
+            names = {"template", "p"}  # --source is a folder on this machine.
+        elif (self.group, self.sub) == ("repo", "sync"):
+            names = {*names, "s"}
+        for value in (value for name, value in self.flags if name in names and "/" in value):
             target = parse_slug(value)
             if not target:
                 raise UnsureError("the repository in this command")
@@ -301,7 +310,12 @@ def yaml_string(text):
     if text[:1] == "'":
         return text[1:-1].replace("''", "'") if re.fullmatch(r"'(?:[^']|'')*'", text) else None
     if text[:1] == '"':
+        def character(match):
+            return json.dumps(chr(int(match[1], 16)))[1:-1] if match[1] else match[0]
+
         try:
+            # YAML writes an emoji as \UXXXXXXXX, which JSON does not know.
+            text = re.sub(r"\\(?:U([0-9A-Fa-f]{8})|.)", character, text)
             value = json.loads(text, strict=False)  # Fails on the escapes that only YAML has.
         except ValueError:
             return None
@@ -335,7 +349,7 @@ def read_aliases():
     try:
         lines = Path(folder, "config.yml").read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
-        return {}
+        return {"co": "pr checkout"}  # The default alias of gh.
     except (OSError, UnicodeDecodeError):
         return None
     inside, pairs, depth = False, [], None
@@ -402,7 +416,7 @@ def alias_expansion(args):
                 extra.append(value)
         try:
             args = shlex.split(text)
-            if args != shlex.split(text, comments=True):
+            if re.search(r"(^|\s)#", text) and args != shlex.split(text, comments=True):
                 raise UnsureError("this gh alias")  # gh and Python disagree about where a comment starts.
         except ValueError as error:
             raise UnsureError("this gh alias") from error
@@ -590,20 +604,28 @@ def unrouted(command):
     return command.group in UNROUTED
 
 
-def check_extension(args, host):
-    """Raise UnsureError if a gh extension command could take a login for one host to another."""
+def check_extension(args, hosts):
+    """Raise UnsureError if a `gh extension` command could take a login for these hosts to another one."""
     args = alias_expansion(list(args))
     command = Command(args) if isinstance(args, list) else None
     if command is None or command.group not in ("extension", "extensions", "ext"):
         return
-    source = next(iter(command.words[2:]), "")
-    if command.sub == "install" and "/" in source:
-        target = parse_slug(source)
-        if target and (target.host or default_host()) == host:
-            return
-    elif command.sub == "install" or len(known_hosts()) < 2:
-        return
-    raise UnsureError("this extension command")
+    used, default = set(), default_host()
+    if command.sub == "install":
+        source = next(iter(command.words[2:]), "")
+        if "/" in source:
+            target = parse_slug(source)
+            if not target:
+                raise UnsureError("the repository in this command")
+            used = {target.host or default}
+    elif command.sub == "search":
+        used = {default}
+    elif command.sub in ("exec", "upgrade"):
+        extension = Command(args[args.index("exec") + 1:]) if "exec" in args else command
+        extension.known = False
+        used = {default, *known_hosts(), *extension.mentioned_hosts(known_hosts())}
+    if used - hosts:
+        raise UnsureError("this extension command")
 
 
 def contact(args, cwd="."):
@@ -682,6 +704,16 @@ def token_hosts(token, hosts):
     return found
 
 
+def ambient_hosts():
+    """Return the hosts whose stored logins are in the environment."""
+    found = set()
+    for names in (TOKEN_VARS[:2], TOKEN_VARS[2:]):
+        token = next((os.environ[name] for name in names if os.environ.get(name)), None)
+        if token:
+            found |= token_hosts(token, {host for host in known_hosts() if token_names(host) == names})
+    return found
+
+
 def ambient_token(host):
     return next((os.environ[name] for name in token_names(host) if os.environ.get(name)), None)
 
@@ -699,11 +731,14 @@ def decide(args, cwd="."):
     try:
         contacted = contact(args, cwd)
         shell = alias_expansion(list(args)) if pinned else None
-        if isinstance(shell, str) and (len(known_hosts()) > 1 or "ghe.com" in " ".join([shell, *args]).lower()) and not shim_status()["active"]:
+        if isinstance(shell, str) and not shim_status()["active"] and (
+                known_hosts() | {default_host()} != {"github.com"} or "ghe.com" in " ".join([shell, *args]).lower()):
             raise UnsureError("this shell alias")  # Without the shim, nothing checks the commands inside it.
         if not contacted:
-            if pinned:
-                check_extension(args, env.get("GHR_PINNED_HOST", "github.com"))
+            # These commands get no login from ghr, but one may already be in the environment.
+            held = {env.get("GHR_PINNED_HOST", "github.com")} if pinned else ambient_hosts() if "ext" in " ".join(args) else set()
+            if held:
+                check_extension(args, held)
             return env, None, {"source": "none", "detail": "ghr does not route this command. gh uses its own state."}
         host = contacted[1]
     except UnsureError as error:

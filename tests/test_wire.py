@@ -127,6 +127,16 @@ repo view other.corp:8443/o/r
 repo view other_x.corp/o/r
 repo sync other_x.corp/o/r
 repo create acme/new --private --template other.corp:8443/o/r
+repo create acme/new --private -p other.ghe.com/o/r
+repo sync acme/app -s other.ghe.com/o/r
+co 1
+co 1 -R tenant.ghe.com/o/r
+own 1
+myext list other.ghe.com/o/r
+myext other.corp/o/r
+myext --repo=other.ghe.com/o/r
+extension exec myext list other.ghe.com/o/r
+extension search x
 extension install other.ghe.com/o/gh-r
 extension install other.corp/o/gh-r
 ext install tenant.ghe.com/o/gh-r
@@ -190,10 +200,20 @@ EXTRA = [
     # T3 Code and similar tools export the login of the folder a session started in.
     *[("hub", {"GH_TOKEN": "FAKE-gh-active"}, line) for line in
       ("pr list -R tenant.ghe.com/corp/app", "api --hostname tenant.ghe.com user", "pr list", "repo fork tenant.ghe.com/corp/app --org acme")],
+    *[("hub", {"GH_TOKEN": "FAKE-gh-active"}, line) for line in
+      ("extension install tenant.ghe.com/o/gh-r", "extension exec myext tenant.ghe.com/o/r", "myext tenant.ghe.com/o/r", "own 1")],
+    ("tenant", {"GH_TOKEN": "FAKE-tn-active"}, "extension search x"),
     ("ghes", {"GH_ENTERPRISE_TOKEN": "FAKE-ge-active"}, "api --hostname other.corp user"),
 ]
 PINNED = ["pr list", "api user", "api --hostname tenant.ghe.com user", "api --hostname other.corp user", "api http://other.corp/x",
           "pr list -R tenant.ghe.com/corp/app", "pr list -R acme/app", "secret list --user", "gist list", "repo view", "tme"]
+
+
+EXTENSION = """#!/bin/sh
+for word; do case $word in *.*/*) host=${word#*=}; host=${host%%/*};; esac; done
+case $host in ''|github.com|*.ghe.com) token=${GH_TOKEN:-$GITHUB_TOKEN};; *) token=$GH_ENTERPRISE_TOKEN;; esac
+[ -n "$token" ] && curl -s --unix-socket "$GH_CONFIG_DIR/s" -H "Authorization: token $token" "http://${host:-github.com}/x"
+"""
 
 
 class Recorder(BaseHTTPRequestHandler):
@@ -261,9 +281,15 @@ class WireTests(unittest.TestCase):
             folder = root / f"c{number}"
             folder.mkdir()
             cls.write_logins(folder, LOGINS)
+            # An extension that sends the token from its environment to the host in its arguments.
+            extension = root / "home" / ".local" / "share" / "gh" / "extensions" / "gh-myext" / "gh-myext"
+            extension.parent.mkdir(parents=True, exist_ok=True)
+            extension.write_text(EXTENSION)
+            extension.chmod(0o755)
             (folder / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {folder}/s\naliases:\n'
                                                "    tme: api --hostname tenant.ghe.com user\n"
                                                "    tpr: pr list -R tenant.ghe.com/$1\n"
+                                               "    co: pr checkout\n    own: pr checkout $1 -R tenant.ghe.com/corp/app\n"
                                                "    shellarg: '!gh api --hostname $1 user'\n"
                                                "    shellalias: '!gh api --hostname tenant.ghe.com user'\n"
                                                "    commented: pr list # -R acme/app\n"
@@ -335,7 +361,8 @@ class WireTests(unittest.TestCase):
     def test_pinned_logins_stay_on_their_host(self):
         ghr = [sys.executable, "-m", "ghr"]
         self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in [*PINNED, "label clone tenant.ghe.com/o/r", "shellalias", "shellarg tenant.ghe.com",
-                                                                                         "extension install tenant.ghe.com/o/gh-r"]
+                                                                                         "extension install tenant.ghe.com/o/gh-r", "extension search x",
+                                                                                         "extension exec myext list tenant.ghe.com/o/r", "co 1", "own 1"]
                     for start in (["gh", "--"], ["exec", "--", "gh"])])
 
     def test_unlisted_github_login_and_mixed_remotes(self):
@@ -349,7 +376,7 @@ class WireTests(unittest.TestCase):
                 ("tenant", "pr list -R github.com/acme/app", "gh-rule"), ("ghes", "api user", "gh-rule"),
                 ("hub", "api --hostname tenant.ghe.com user", "tn-rule"), ("hub", "tme", "tn-rule"), ("none", "tpr corp/app", "tn-rule"),
                 ("hub", "shellalias", "tn-rule"), ("tenant", "search prs foo", "gh-rule"), ("mixed", "pr list", "gh-rule"),
-                ("ghes", "repo view acme/app", "gh-rule"), ("none", "gist list", "gh-rule")]:
+                ("ghes", "repo view acme/app", "gh-rule"), ("tenant", "co 1", "tn-rule"), ("ghes", "co 1", "ge-rule"), ("mixed", "co 1", "gh-rule"), ("none", "gist list", "gh-rule")]:
             with self.subTest(place=place, line=line):
                 self.assertIn(f"FAKE-{expected}", [token for _, token in self.send(place, {}, ["gh", *line.split()])])
 
@@ -357,7 +384,7 @@ class WireTests(unittest.TestCase):
         only = {"github.com": LOGINS["github.com"]}
         rules = self.root / "one.json"
         rules.write_text(json.dumps({"version": 1, "mappings": [], "owners": [{"owner": "*", "host": "github.com", "account": "gh-rule"}]}))
-        for line in ("repo edit --homepage https://example.com/docs/site", "repo create acme/new --private --homepage https://example.com/a/b",
+        for line in ("co 1", "myext list", "repo edit --homepage https://example.com/docs/site", "repo create acme/new --private --homepage https://example.com/a/b",
                      "project list", "gist view https://gist.github.com/abc123", "repo autolink create A- https://jira.example.com/browse/<num>",
                      "pr view https://github.com/me/mine/tree/x", "label clone acme/app", "variable list", "pr list", "secret list --user", "repo fork --org acme", "repo list", "repo view x", "project list --owner acme", "gist list",
                      "event subscription list", "variable list --org acme", "repo license list", "codespace list"):
@@ -411,13 +438,13 @@ class WireTests(unittest.TestCase):
             "host": "api user\n--hostname tenant.ghe.com", "comment": f"pr list # {tenant}", "hash": f"pr list {tenant} --base a#b",
             "back": f"pr list {tenant} --base 'a\\\\b \\d'", "quote": f"pr list {tenant} --base \"it's, {{x}}: 'y'\"",
             "a:b": f"pr list {tenant}", "two words": f"pr list {tenant}", "\U0001f600": f"pr list {tenant}", "caf\u00e9": f"pr list {tenant}",
-            "emoji": f"pr list {tenant} --base \U0001f600", "nbsp": f"pr list {tenant} --base a\u00a0b", "dollar": "pr list -R $1/o/r",
+            "midhash": f"pr list {tenant} --base a#b", "emoji": f"pr list {tenant} --base \U0001f600", "nbsp": f"pr list {tenant} --base a\u00a0b", "dollar": "pr list -R $1/o/r",
             "long": f"pr list --base '{'word ' * 60}' {tenant}", "pr mine": f"pr list {tenant}", "sh": f"!gh pr list {tenant}",
-            "multi": f"!gh pr list {tenant}\necho done\n", "plain": "pr list"}
+            "multi": f"!gh pr list {tenant}\necho done\n", "plain": "pr list", "co": f"pr checkout 1 {tenant}"}
         for start in ("aliases: {}\n", "aliases:\n    keep: pr status\n"):
             for name, text in aliases.items():
                 (folder / "config.yml").write_text(head + start)
-                saved = subprocess.run([REAL, "alias", "set", name, "-"], env=env, input=text, capture_output=True, text=True)
+                saved = subprocess.run([REAL, "alias", "set", name, "-", "--clobber"], env=env, input=text, capture_output=True, text=True)
                 if saved.returncode:
                     continue
                 server.seen.clear()
@@ -431,14 +458,15 @@ class WireTests(unittest.TestCase):
                     if "|" in (folder / "config.yml").read_text().split("aliases:")[1] and name in ("newline", "host"):
                         # ghr does not read values that span lines. It warns and sets no login.
                         self.assertEqual({token for _, token in seen}, {"FAKE-tn-active"})
-                    elif name in ("newline", "tab", "crlf", "host", "back", "quote", "a:b", "caf\u00e9", "dollar", "long", "sh", "multi"):
+                    elif name in ("newline", "tab", "crlf", "host", "back", "quote", "a:b", "caf\u00e9", "dollar", "long", "sh", "multi", "emoji", "midhash",
+                                  "\U0001f600", "co"):
                         self.assertEqual({token for _, token in seen}, {"FAKE-tn-rule"})
                     if name == "plain":
                         self.assertEqual({token for _, token in seen}, {"FAKE-gh-rule"})
 
     def test_paths_and_other_sites_are_not_hosts(self):
         for line in ("gist create a.b/c/d", "skill install acme/app docs.v1/a/b", "repo autolink create A- https://jira.example.com/browse/x",
-                     "repo create acme/new --private --source a.b/c/d"):
+                     "repo create acme/new --private --source a.b/c/d", "repo list --json name --template {{.a}}/{{.b}}/x", "co 1"):
             with self.subTest(line):
                 env = {**self.env, "GH_CONFIG_DIR": str(self.root / "c0")}
                 result = subprocess.run([sys.executable, "-m", "ghr", "which", "--", *line.split()], cwd=self.root / "hub", env=env,
