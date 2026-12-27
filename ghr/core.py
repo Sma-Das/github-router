@@ -71,7 +71,10 @@ def real_gh():
 
 
 def mark_tried(env, binary):
-    env["GHR_GH_TRIED"] = os.pathsep.join(dict.fromkeys([*tried_gh(), binary]))
+    """Remember a wrapper script. gh itself is never marked, so nested calls keep using the same gh."""
+    with open(binary, "rb") as stream:
+        if stream.read(2) == b"#!":
+            env["GHR_GH_TRIED"] = os.pathsep.join(dict.fromkeys([*tried_gh(), binary]))
     return env
 
 
@@ -247,12 +250,13 @@ def parse_remote(url):
         parsed = urlsplit(url)
         if parsed.scheme not in ("https", "http", "ssh", "git") or not parsed.hostname:
             return None
-        host, path, protocol = parsed.hostname.lower(), parsed.path, parsed.scheme
+        # SSH matches aliases by exact case, and urlsplit lowercases the hostname.
+        host, path, protocol = parsed.netloc.rsplit("@", 1)[-1].rsplit(":", 1)[0], parsed.path, parsed.scheme
     else:
         match = re.fullmatch(r"(?:[^@/]+@)?([^:/]+):(.+)", url)
         if not match:
             return None
-        host, path, protocol = match[1].lower(), match[2], "ssh"
+        host, path, protocol = match[1], match[2], "ssh"
     path = path.strip("/").removesuffix(".git")
     if len(path.split("/")) != 2 or any(p in ("", ".", "..") for p in path.split("/")):
         return None
@@ -261,44 +265,48 @@ def parse_remote(url):
     return {"host": host, "repo": path, "protocol": protocol}
 
 
-def checkout_root(path, env):
-    result = git(path, "rev-parse", "--show-toplevel", env=env)
-    if not result.returncode:
-        return canonical(result.stdout.strip())
-    bare = git(path, "rev-parse", "--is-bare-repository", "--absolute-git-dir", env=env).stdout.splitlines()
-    return canonical(bare[1]) if len(bare) == 2 and bare[0] == "true" else None
-
-
 def repository(path):
+    """Describe the checkout that contains a folder."""
     # During a clone, Git sets GIT_DIR to the new repository while the folder still belongs to another one.
     env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
-    root = checkout_root(path, env)
-    if root is None and os.environ.get("GIT_DIR"):
-        env = None
-        root = checkout_root(path, env)
-    if root is None:
-        return None
 
-    def git(folder, *args):
-        return capture(["git", "-C", str(folder), *args], env=env)
+    def run(folder, *args):
+        return git(folder, *args, env=env)
 
-    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    result = run(path, "rev-parse", "--show-toplevel")
+    if not result.returncode:
+        root = canonical(result.stdout.strip())
+    else:
+        bare = run(path, "rev-parse", "--is-bare-repository", "--absolute-git-dir").stdout.splitlines()
+        if len(bare) != 2 or bare[0] != "true":
+            return None
+        root = canonical(bare[1])
+    common = run(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common_dir = canonical(common.stdout.strip()) if not common.returncode else root / ".git"
     # Linked worktrees inherit the mapping of their primary checkout.
     primary = common_dir.parent if common_dir.name == ".git" else root
-    remotes, unreadable = [], []
-    names = git(root, "remote")
-    for name in names.stdout.splitlines():
-        for direction, flags in (("fetch", []), ("push", ["--push"])):
-            urls = git(root, "remote", "get-url", *flags, "--all", name)
-            for url in urls.stdout.splitlines():
-                remote = parse_remote(url)
-                if remote:
-                    remotes.append(dict(remote, name=name, direction=direction))
-        if not any(remote["name"] == name for remote in remotes):
-            unreadable.append(name)
+    remotes, names = [], []
+    for line in run(root, "remote", "-v").stdout.splitlines():
+        match = re.match(r"(\S+)\t(.+) \((fetch|push)\)", line)
+        if not match:
+            continue
+        names.append(match[1])
+        remote = parse_remote(match[2])
+        if remote:
+            remotes.append(dict(remote, name=match[1], direction=match[3]))
+    unreadable = sorted(set(names) - {remote["name"] for remote in remotes})
     return {"path": str(root), "primary": str(primary), "remotes": remotes,
             **({"unreadable": unreadable} if unreadable else {})}
+
+
+def git_dir_repository():
+    """Return the repository GIT_DIR names, which can differ from the one around the current folder."""
+    value = os.environ.get("GIT_DIR")
+    if not value:
+        return None
+    folder = canonical(value)
+    folder = folder.parent if folder.name == ".git" else folder
+    return repository(folder) if folder.is_dir() else None
 
 
 def is_within(path, parent):
@@ -338,9 +346,9 @@ def resolve_owner(path, repo, host, target, owners):
     return mapping
 
 
-def resolve(path, host=None, use_pin=False, target=None):
+def resolve(path, host=None, use_pin=False, target=None, repo=None):
     path = canonical(path)
-    repo = repository(path)
+    repo = repo or repository(path)
     target = normalize_repo(target) if target else None
     pinned = {k: os.environ.get("GHR_PINNED_" + k.upper()) for k in ("path", "host", "account")}
     if use_pin and all(pinned.values()):
@@ -541,7 +549,14 @@ def credential(action, stream, output):
             raise RouterError("ghr supports HTTPS Git authentication only.")
         # Git LFS asks for OWNER/REPO.git/info/lfs. The repository is the first two parts.
         target = "/".join(unquote(fields.get("path", "")).strip("/").split("/")[:2]) or None
-        mapping = resolve(Path.cwd(), host, use_pin=True, target=target)
+        folder, named = Path.cwd(), git_dir_repository()
+        if named and target and any(r["host"] == host and r["repo"].lower() == target.lower().removesuffix(".git")
+                                    for r in named["remotes"]):
+            # git --git-dir names another repository. A clone below this checkout still belongs to this one.
+            around = repository(folder)
+            if not around or not is_within(canonical(named["path"]), canonical(around["path"])):
+                folder = named["path"]
+        mapping = resolve(folder, host, use_pin=True, target=target)
         token = token_for(host, mapping["account"])
         output.write(f"username={mapping['account']}\npassword={token}\n\n")
         return 0

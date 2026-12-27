@@ -22,7 +22,7 @@ ghr sync claude-code      # an instruction file, only when you name it
 | Owner rule | `owners` |
 | Route for one remote, if every checkout agrees | `repositories` |
 
-Folder routes have no equivalent there, so `ghr` does not copy them. Rules you added in T3 Code stay, and `ghr doctor` lists them. Pass `--prune` to remove them. If T3 Code saves its settings during a sync, `ghr` reads them again and retries. To start from the rules you already have there, run `ghr owners import t3code`.
+Folder routes have no equivalent there, so `ghr` does not copy them. `ghr` remembers which rules it wrote, in `~/.config/ghr/t3code-synced.json`, and removes them when you remove them from `ghr`. Rules you added in T3 Code stay, and `ghr doctor` lists them. Pass `--prune` to remove them. If T3 Code saves its settings during a sync, `ghr` reads them again and retries. To start from the rules you already have there, run `ghr owners import t3code`.
 
 A token or sign-in saved in T3 Code overrides these rules. `ghr sync` and `ghr doctor` warn about it, and you remove it in Settings > Source control & issues.
 

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .core import RouterError, read_config
+from .core import RouterError, config_path, read_config
 
 BLOCK_START = "<!-- ghr:start -->"
 BLOCK_END = "<!-- ghr:end -->"
@@ -87,6 +87,9 @@ class Integration:
     def plan(self, prune=False):
         raise NotImplementedError
 
+    def written(self):
+        """Called after a sync, so that the next one can remove rules that ghr wrote and no longer has."""
+
     def warnings(self):
         """Settings that stop the rules from working."""
         return []
@@ -155,21 +158,44 @@ class T3Code(Integration):
         self.github(json.loads(json.dumps(data)))  # Check a copy, so that empty sections are not added.
         rules = self.rules()
         before = json.dumps(data)
-        for host, wanted in rules.items():
+        previous = self.previous()
+        for host in {**previous, **rules}:
+            wanted = rules.get(host, {"owners": {}, "repositories": {}})
+            old = previous.get(host, {})
             hosts = child(child(child(data, "sourceControlHosts"), "github"), "hosts")
             entry = hosts.setdefault(host, {"enabled": True}) or child(hosts, host)
             if wanted.get("account"):
                 entry["account"] = wanted["account"]
-            elif prune:
-                entry.pop("account", None)
+            elif entry.get("account") and (prune or entry["account"] == old.get("account")):
+                del entry["account"]
             for kind in ("owners", "repositories"):
-                merged = {**({} if prune else entry.get(kind) or {}), **wanted[kind]}
+                current = entry.get(kind) or {}
+                # Drop what ghr wrote earlier and no longer has, unless someone changed it since.
+                kept = {} if prune else {name: account for name, account in current.items()
+                                         if old.get(kind, {}).get(name) != account}
+                merged = {**kept, **wanted[kind]}
                 merged = {key: account for key, account in sorted(merged.items()) if account}
                 if merged != (entry.get(kind) or {}):
                     entry[kind] = merged
         if json.dumps(data) == before:
             return {}
         return {self.path(): json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if (text or "").endswith("\n") else "")}
+
+    def record_path(self):
+        return config_path().parent / "t3code-synced.json"
+
+    def previous(self):
+        try:
+            data = json.loads(read_text(self.record_path()) or "{}")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) and all(isinstance(v, dict) for v in data.values()) else {}
+
+    def written(self):
+        text = json.dumps(self.rules(), indent=2, sort_keys=True) + "\n"
+        before = read_text(self.record_path())
+        if text != before:
+            write_atomic(self.record_path(), text, before)
 
     def warnings(self):
         section = self.github(self.read()[1])
@@ -284,6 +310,8 @@ def sync(names=(), dry_run=False, prune=False):
             break
         if changes:
             written.add(real)
+        if not dry_run:
+            integration.written()
         results.append({"name": integration.name, "changed": [str(p) for p in changes], "dry_run": dry_run,
                         "warnings": warnings})
     return results

@@ -57,7 +57,7 @@ For each command, `ghr` finds the target repository from `--repo`, a URL, an API
 4. A folder route for the current folder, if no owner rule matched.
 5. No match: `gh` runs unchanged with its active login. Git over HTTPS stops with an error.
 
-A login is only used for the host that `gh` will contact. An API URL on another host, with a port, or over plain HTTP gets no login from `ghr`.
+A login only goes to its own host. If you use more than one GitHub host and `ghr` cannot tell which one a command contacts, it sets no login and prints a warning. `gh` then uses its active login for that host. An API URL with a port or over plain HTTP gets no login from `ghr` either.
 
 If the matching login is signed out, the command stops with exit code 4. It never retries with another login.
 
@@ -131,8 +131,8 @@ The router does not change commit authorship. Use repository-local `user.name` a
 
 ## Limits
 
-- `ghr` reads the command line. It cannot see a repository named only in standard input, in an `--input` file, or inside your own `gh alias`. Those use the current checkout's login.
-- An extension gets a login only for github.com, because `ghr` cannot tell which host it contacts.
+- `ghr` reads the command line. It cannot see a repository named only in standard input, or in an `--input` file. Those use the current checkout's login.
+- An extension gets a login only if you use a single GitHub host, because `ghr` cannot tell which host it contacts.
 - A tool that calls the real `gh` by its full path skips the shim.
 - `ghr` keeps logins from being mixed up. It does not stop an agent that wants another login, because every process you run can read `gh`'s stored logins. See [SECURITY.md](SECURITY.md).
 
@@ -155,7 +155,7 @@ npm run test:demo
 scripts/update-gh-flags.py   # after a gh release adds flags
 ```
 
-The tests run real Git and an offline `gh`. They do not contact GitHub.
+The tests run real Git and an offline `gh`. `tests/test_wire.py` runs the real `gh` against a local socket with fake tokens, and checks that each token only reaches its own host. No test contacts GitHub.
 
 ### Build and deploy the demo
 

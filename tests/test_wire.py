@@ -1,0 +1,311 @@
+"""Run the real gh and record which host receives which token.
+
+gh sends an environment token to more than one host, so a wrong guess in ghr would leak a login.
+The offline fixture cannot show that. Here gh talks to a local socket and every token is fake.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from ghr.core import is_shim, normalize_host
+from support import ROOT
+
+LOGINS = {"github.com": ("gh-active", "gh-rule"), "tenant.ghe.com": ("tn-active", "tn-rule"),
+          "git.example.com": ("ge-active", "ge-rule")}
+OWNER_OF = {f"FAKE-{login}": host for host, logins in LOGINS.items() for login in logins}
+REAL = next((path for folder in os.environ.get("PATH", "").split(os.pathsep)
+             for path in [shutil.which("gh", path=folder)] if path and not is_shim(path)), None)
+
+COMMANDS = """
+pr list
+pr view 1
+pr status
+pr checkout 1
+pr list -R acme/app
+pr list -R tenant.ghe.com/corp/app
+pr list -R git.example.com/corp/app
+pr list -R ghe/o/r
+pr list -R other.corp/o/r
+pr list -R other.corp:8443/o/r
+pr list -R git+https://other.corp/o/r
+pr view https://other.corp/o/r/pull/3
+pr view HTTPS://other.corp/o/r/pull/3
+pr view https://other.corp/o/r/pull/3 -R git.example.com/a/b
+pr view https://tenant.ghe.com/o/r/pull/3 -R acme/app
+issue list
+issue view https://other.corp/o/r/issues/3 -R git.example.com/a/b
+issue transfer 1 acme/other
+release list
+run list
+workflow list
+label list
+cache list
+ruleset list
+ruleset list -o acme
+secret list
+secret list --user
+secret list --org acme
+secret set X --user --body x
+variable list
+variable list --org acme
+event subscription list
+repo view
+repo view justname
+repo view acme/app
+repo view tenant.ghe.com/corp/app
+repo list
+repo list acme
+repo license list
+repo gitignore list
+repo deploy-key list
+repo autolink list
+repo fork --org acme
+repo fork tenant.ghe.com/corp/app --org acme
+repo fork tenant.ghe.com/corp/app
+repo sync acme/app
+repo edit --description x
+repo create newrepo --private
+repo delete tenant.ghe.com/corp/app --yes
+search prs foo
+search prs --repo acme/app
+search code x --owner acme
+gist list
+gist view abc
+gist view https://gist.tenant.ghe.com/u/abc
+org list
+status
+status -o acme
+ssh-key list
+gpg-key list
+project list --owner acme
+project view 1 --owner acme
+codespace list
+api user
+api --hostname tenant.ghe.com user
+api --hostname git.example.com user
+api --hostname other.corp user
+api repos/acme/app
+api repos/{owner}/{repo}
+api http://other.corp/x
+api https://other.corp/x
+api https://git.example.com:8443/x
+api https://api.github.com/user
+api https://uploads.github.com/repos/acme/app/releases/1/assets
+api https://api.tenant.ghe.com/user
+api graphql -f query=query{viewer{login}}
+api graphql -f query=query($o:String!){repository(owner:$o,name:"x"){id}} -f o=acme
+attestation verify README -R acme/app
+attestation trusted-root --hostname tenant.ghe.com
+attestation verify README --owner acme --hostname tenant.ghe.com
+browse -n -R tenant.ghe.com/corp/app
+project link 1 --owner acme --repo tenant.ghe.com/corp/app
+project link 1 --owner acme
+skill search x
+preview prompter
+co 1
+agent-task list
+run view https://tenant.ghe.com/corp/app/actions/runs/1
+release view v1 -R tenant.ghe.com/corp/app
+issue create --title x --body https://tenant.ghe.com/o/r
+pr create --title x --body y --head z
+gist create README -p
+gist clone https://gist.tenant.ghe.com/u/abc x
+gist edit abc
+org list --limit 1
+repo set-default tenant.ghe.com/corp/app
+repo rename x --yes
+repo rename x -R tenant.ghe.com/corp/app --yes
+repo archive tenant.ghe.com/corp/app --yes
+repo clone tenant.ghe.com/corp/app x
+repo clone corp x2
+repo clone git@tenant.ghe.com:corp/app.git x3
+tme
+tpr corp/app
+shellalias
+""".strip().splitlines()
+EXTRA = [
+    # (checkout, environment, command)
+    *[(place, {"GH_REPO": "tenant.ghe.com/corp/app"}, line) for place in ("hub", "none") for line in
+      ("search prs foo", "gist list", "org list", "pr list", "api repos/{owner}/{repo}", "repo view", "secret list --user")],
+    ("ghes", {"GH_REPO": "ghe/o/r"}, "pr list"),
+    ("ghes", {"GH_REPO": "not a repo"}, "pr list"),
+    *[(place, {"GH_HOST": host}, line) for place in ("hub", "tenant", "ghes") for host in ("tenant.ghe.com", "github.com", "other.corp")
+      for line in ("pr list", "api user", "repo list", "pr list -R acme/app")],
+    ("tenant", {"GIT_DIR": "{root}/hub/.git"}, "pr list"),
+    ("hub", {"GIT_DIR": "{root}/tenant/.git"}, "pr list"),
+    # T3 Code and similar tools export the login of the folder a session started in.
+    *[("hub", {"GH_TOKEN": "FAKE-gh-active"}, line) for line in
+      ("pr list -R tenant.ghe.com/corp/app", "api --hostname tenant.ghe.com user", "pr list", "repo fork tenant.ghe.com/corp/app --org acme")],
+    ("ghes", {"GH_ENTERPRISE_TOKEN": "FAKE-ge-active"}, "api --hostname other.corp user"),
+]
+PINNED = ["pr list", "api user", "api --hostname tenant.ghe.com user", "api --hostname other.corp user", "api http://other.corp/x",
+          "pr list -R tenant.ghe.com/corp/app", "pr list -R acme/app", "secret list --user", "gist list", "repo view", "tme"]
+
+
+class Recorder(BaseHTTPRequestHandler):
+    def address_string(self):
+        return "local"
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.seen.append((self.headers.get("Host", ""), self.headers.get("Authorization", "")))
+        body = json.dumps({"data": {"viewer": {"login": "x"}}, "login": "x", "id": 1}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Oauth-Scopes", "repo, read:org, gist, project, admin:org")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = reply
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # gh may exit before it reads the whole reply.
+
+
+@unittest.skipUnless(REAL, "needs GitHub CLI")
+class WireTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Socket paths must be short.
+        cls.temp = tempfile.TemporaryDirectory(prefix="ghrw", dir="/tmp")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = root = Path(cls.temp.name).resolve()
+        (root / "home").mkdir()
+        base = {key: value for key, value in os.environ.items() if not key.startswith(("GH_", "GHR_", "GITHUB_", "GIT_"))}
+        cls.env = {**base, "HOME": str(root / "home"), "PYTHONPATH": str(ROOT), "GHR_CONFIG": str(root / "ghr.json"),
+                   "GIT_CONFIG_GLOBAL": str(root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1", "GH_PROMPT_DISABLED": "1",
+                   "GH_NO_UPDATE_NOTIFIER": "1", "GIT_TERMINAL_PROMPT": "0", "T3CODE_HOME": str(root / "t3"),
+                   "PATH": os.pathsep.join([str(root / "shims"), str(Path(REAL).parent), base["PATH"]])}
+        for name, urls in {"hub": ["https://github.com/me/mine.git"], "tenant": ["https://tenant.ghe.com/corp/app.git"],
+                           "ghes": ["https://git.example.com/corp/app.git"], "none": [],
+                           "mixed": ["https://tenant.ghe.com/corp/app.git", "https://github.com/up/stream.git"]}.items():
+            subprocess.run(["git", "init", "-q", str(root / name)] if urls else ["mkdir", str(root / name)], check=True, env=cls.env)
+            for remote, url in zip(("origin", "upstream"), urls):
+                subprocess.run(["git", "-C", str(root / name), "remote", "add", remote, url], check=True, env=cls.env)
+        (root / "ghr.json").write_text(json.dumps({"version": 1, "mappings": [], "owners": [
+            {"owner": "*", "host": host, "account": logins[1]} for host, logins in LOGINS.items()]}))
+        subprocess.run([sys.executable, "-m", "ghr", "shim", "install", "--dir", str(root / "shims")],
+                       check=True, env=cls.env, cwd=ROOT, capture_output=True)
+        cls.workers = queue.Queue()
+        for number in range(6):
+            folder = root / f"c{number}"
+            folder.mkdir()
+            cls.write_logins(folder, LOGINS)
+            (folder / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {folder}/s\naliases:\n'
+                                               "    tme: api --hostname tenant.ghe.com user\n"
+                                               "    tpr: pr list -R tenant.ghe.com/$1\n"
+                                               "    shellalias: '!gh api --hostname tenant.ghe.com user'\n")
+            server = Server(str(folder / "s"), Recorder)
+            server.seen = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cls.addClassCleanup(server.server_close)
+            cls.addClassCleanup(server.shutdown)
+            cls.workers.put((folder, server))
+
+    @staticmethod
+    def write_logins(folder, logins):
+        text = ""
+        for host, (active, rule) in logins.items():
+            text += (f"{host}:\n    users:\n        {active}:\n            oauth_token: FAKE-{active}\n"
+                     f"        {rule}:\n            oauth_token: FAKE-{rule}\n    oauth_token: FAKE-{active}\n    user: {active}\n")
+        (folder / "hosts.yml").write_text(text)
+        (folder / "hosts.yml").chmod(0o600)
+
+    def send(self, place, env, command, logins=None):
+        """Run one command and return [(host, token)]."""
+        folder, server = self.workers.get()
+        try:
+            server.seen.clear()
+            if logins:
+                self.write_logins(folder, logins)
+            values = {key: value.format(root=self.root) for key, value in env.items()}
+            result = subprocess.run(command, cwd=self.root / place, env={**self.env, "GH_CONFIG_DIR": str(folder), **values},
+                                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertNotIn("Traceback", result.stderr)
+            return [(normalize_host(host.split(":")[0]), auth.split()[-1] if auth else None) for host, auth in server.seen]
+        finally:
+            if logins:
+                self.write_logins(folder, LOGINS)
+            self.workers.put((folder, server))
+
+    def check(self, cases):
+        """Every token must reach only its own host."""
+        def run(case):
+            return case, self.send(*case)
+        contacted = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for (place, env, command, *_), requests in pool.map(run, cases):
+                for host, token in requests:
+                    contacted += 1
+                    with self.subTest(place=place, env=env, command=" ".join(command[-6:]), sent_to=host):
+                        self.assertIn(OWNER_OF.get(token, host), (host,), f"{token} reached {host}")
+        self.assertGreater(contacted, len(cases) // 3, "gh did not reach the recorder")
+
+    def test_every_token_reaches_only_its_own_host(self):
+        self.check([(place, {}, ["gh", *line.split()])
+                    for place in ("hub", "tenant", "ghes", "none", "mixed") for line in COMMANDS])
+
+    def test_environment_variables_do_not_redirect_a_login(self):
+        self.check([(place, env, ["gh", *line.split()]) for place, env, line in EXTRA])
+
+    def test_pinned_logins_stay_on_their_host(self):
+        ghr = [sys.executable, "-m", "ghr"]
+        self.check([(place, {}, [*ghr, *start, *line.split()]) for place in ("hub", "tenant", "ghes") for line in PINNED
+                    for start in (["gh", "--"], ["exec", "--", "gh"])])
+
+    def test_unlisted_github_login_and_mixed_remotes(self):
+        logins = {host: LOGINS[host] for host in ("tenant.ghe.com", "git.example.com")}
+        self.check([(place, {}, ["gh", *line.split()], logins) for place in ("mixed", "tenant") for line in
+                    ("pr list", "api user", "repo view", "secret list --user")])
+
+    def test_the_rule_decides_the_login(self):
+        for place, line, expected in [
+                ("hub", "pr list", "gh-rule"), ("tenant", "pr list", "tn-rule"), ("ghes", "pr list", "ge-rule"),
+                ("tenant", "pr list -R github.com/acme/app", "gh-rule"), ("ghes", "api user", "gh-rule"),
+                ("hub", "api --hostname tenant.ghe.com user", "tn-rule"), ("hub", "tme", "tn-rule"), ("none", "tpr corp/app", "tn-rule"),
+                ("hub", "shellalias", "tn-rule"), ("tenant", "search prs foo", "gh-rule"), ("mixed", "pr list", "gh-rule"),
+                ("ghes", "repo view acme/app", "gh-rule"), ("none", "gist list", "gh-rule")]:
+            with self.subTest(place=place, line=line):
+                self.assertIn(f"FAKE-{expected}", [token for _, token in self.send(place, {}, ["gh", *line.split()])])
+
+    def test_with_only_github_every_command_uses_the_rule(self):
+        only = {"github.com": LOGINS["github.com"]}
+        rules = self.root / "one.json"
+        rules.write_text(json.dumps({"version": 1, "mappings": [], "owners": [{"owner": "*", "host": "github.com", "account": "gh-rule"}]}))
+        for line in ("pr list", "secret list --user", "repo fork --org acme", "repo list", "repo view x", "project list --owner acme", "gist list",
+                     "event subscription list", "variable list --org acme", "repo license list", "codespace list"):
+            with self.subTest(line):
+                tokens = {token for _, token in self.send("hub", {"GHR_CONFIG": str(rules)}, ["gh", *line.split()], only)}
+                self.assertEqual(tokens, {"FAKE-gh-rule"})
+
+    def test_piped_query_reaches_gh(self):
+        folder, server = self.workers.get()
+        try:
+            command = 'gh api graphql -F query=@<(echo "query{viewer{login}}") --verbose'
+            result = subprocess.run(["bash", "-c", command], cwd=self.root / "hub", capture_output=True, text=True, timeout=60,
+                                    env={**self.env, "GH_CONFIG_DIR": str(folder)})
+            self.assertIn("viewer", result.stdout.split("< HTTP")[0])
+        finally:
+            self.workers.put((folder, server))
+
+
+if __name__ == "__main__":
+    unittest.main()

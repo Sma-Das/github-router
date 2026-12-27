@@ -222,7 +222,7 @@ def main(argv=None):
                 command = command[1:]
             if args.command == "gh":
                 command = ["gh", *command]
-                if command[1:2] == ["auth"] and command[2:3] in (["switch"], ["login"], ["logout"], ["setup-git"]):
+                if command[1:2] == ["auth"] and {"switch", "login", "logout", "setup-git"} & set(command[2:]):
                     raise RouterError("Run account management directly with gh. Routed commands must not change shared auth state.")
             if not command:
                 raise RouterError("Supply a command after --, for example: ghr exec -- claude")
@@ -242,7 +242,9 @@ def main(argv=None):
             env = process_env(mapping)
             os.chdir(path)
             if command[0] == "gh":
-                gh.drop_foreign_token(command[1:], env, mapping["host"])
+                os.environ.clear()
+                os.environ.update(env)
+                env, _ = gh.environment(command[1:])  # Drops the login if gh would contact another host.
                 command[0] = real_gh()
             os.execvpe(command[0], command, env)
             return

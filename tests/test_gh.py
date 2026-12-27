@@ -219,7 +219,8 @@ class ShimTests(Sandbox):
                 self.assertEqual(selected["host"] if selected else None, expected)
 
     def test_pinned_login_is_not_sent_to_another_host(self):
-        pinned = {"GHR_PINNED_ACCOUNT": "user-1", "GHR_PINNED_HOST": "git.example.com", "GH_ENTERPRISE_TOKEN": "pinned"}
+        pinned = {"GHR_PINNED_ACCOUNT": "user-1", "GHR_PINNED_HOST": "git.example.com",
+                  "GH_HOST": "git.example.com", "GH_ENTERPRISE_TOKEN": "pinned"}
         with patch.dict(os.environ, pinned):
             self.assertNotIn("GH_ENTERPRISE_TOKEN", gh.environment(["api", "http://127.0.0.1:9/x"])[0])
             self.assertEqual(gh.environment(["pr", "list"])[0]["GH_ENTERPRISE_TOKEN"], "pinned")
@@ -254,7 +255,7 @@ class ShimTests(Sandbox):
     def test_unreadable_remote_warns(self):
         path = self.repo("odd")
         self.run_cmd("git", "-C", str(path), "remote", "set-url", "origin", "https://github.com/only-one-part")
-        self.assertIn("could not read", self.gh("pr", "list", cwd=path).stderr)
+        self.assertIn("this checkout's remotes", self.gh("pr", "list", cwd=path).stderr)
 
     def test_remotes_without_a_login_are_skipped_like_gh_does(self):
         path = self.repo("fork", "acme")
@@ -320,6 +321,33 @@ class ShimTests(Sandbox):
         inner = self.repo("outer/new", "acme")
         self.run_cmd("git", "-C", str(inner), "remote", "set-url", "origin", "https://github.com/acme/new.git")
         self.assertIn("username=user-2", self.credential(outer, "acme/new.git", GIT_DIR=str(inner / ".git")))
+
+    def test_git_dir_uses_the_route_of_the_repository_it_names(self):
+        here, there = self.repo("here", "someone"), self.repo("there", "someone")
+        core.add_mapping(here, "github.com", "user-1")
+        core.add_mapping(there, "github.com", "user-2")
+        self.assertIn("username=user-2", self.credential(here, "someone/there.git", GIT_DIR=str(there / ".git")))
+        self.assertIn("username=user-1", self.credential(here, "someone/here.git", GIT_DIR=".git"))
+        self.assertEqual(self.token("pr", "list", cwd=here, GIT_DIR=str(there / ".git")), "fixture-token-user-2")
+
+    def test_ssh_alias_case_is_kept(self):
+        ssh = self.bin / "ssh"
+        ssh.write_text('#!/bin/sh\n[ "$3" = GitHub-Work ] && echo hostname github.com || echo "hostname $3"\n')
+        ssh.chmod(0o755)
+        core.ssh_host.cache_clear()
+        for url in ("git@GitHub-Work:acme/app.git", "ssh://git@GitHub-Work:22/acme/app.git"):
+            self.assertEqual(core.parse_remote(url)["host"], "github.com")
+
+    def test_only_wrapper_scripts_are_marked_as_tried(self):
+        binary = self.root / "real"
+        binary.write_bytes(b"\x7fELF")
+        self.assertNotIn("GHR_GH_TRIED", core.mark_tried({}, binary))
+        self.assertIn("GHR_GH_TRIED", core.mark_tried({}, str(self.bin / "gh")))
+
+    def test_ghr_gh_refuses_account_changes_with_flags_first(self):
+        result = self.cli("gh", "--repo", "acme/app", "--", "auth", "--user", "user-2", "switch", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("account management", result.stderr)
 
     def test_checkout_cannot_supply_git(self):
         path = self.repo("app", "acme")

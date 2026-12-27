@@ -93,6 +93,19 @@ class IntegrationTests(Sandbox):
             host = self.read()["sourceControlHosts"]["github"]["hosts"]["github.com"]
             self.assertEqual(host.get("repositories", {}), expected)
 
+    def test_t3_forgets_removed_rules_but_keeps_the_users_own(self):
+        self.write({"sourceControlHosts": {"github": {"hosts": {"github.com": {"repositories": {"mine/own": "user-2"}}}}}})
+        self.rules()
+        path = self.repo("app", "acme")
+        core.add_mapping(path, "github.com", "user-1", "acme/app")
+        integrations.sync()
+        core.remove_mapping(path, "github.com", "acme/app")
+        core.remove_owner("acme", "github.com")
+        core.remove_owner("*", "github.com")
+        self.assertEqual(integrations.sync()[0]["changed"], [str(self.settings)])
+        host = self.read()["sourceControlHosts"]["github"]["hosts"]["github.com"]
+        self.assertEqual((host.get("account"), host["owners"], host["repositories"]), (None, {}, {"mine/own": "user-2"}))
+
     def test_doctor_reports_rules_only_t3_has(self):
         self.write({"sourceControlHosts": {"github": {"hosts": {"github.com": {"owners": {"extra": "user-2"}}}}}})
         self.rules()
